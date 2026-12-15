@@ -144,8 +144,22 @@ public sealed partial class CatalogBuilder
     }
 
     /// <summary>
-    /// Records that a folder was added (or found again) by a search: it's kept for SearchImportDays from now. A title
-    /// added by hand stays kept.
+    /// Writes a .strm for one requested episode of a show, creating the title and season folder if needed. Used when
+    /// Play is pressed on a virtual search card, so the show enters the library immediately without waiting for every
+    /// other episode to be written.
+    /// </summary>
+    public (string Dir, string File) WriteEpisode(TmdbItem s, string root, int season, int episode)
+    {
+        var dir = FindExisting(root, s.Id, false) ?? Path.Combine(root, $"{DisplayName(s.Title, s.Year)} [tmdbid-{s.Id}]");
+        var seasonDir = Path.Combine(dir, $"Season {season:00}");
+        var file = ReuseExisting(seasonDir, Path.Combine(seasonDir, $"{Sanitize(s.Title)} S{season:00}E{episode:00}.strm"), $"* S{season:00}E{episode:00}.strm");
+        WriteStrm(file, _urls.Episode(s.Id, season, episode));
+        return (dir, file);
+    }
+
+    /// <summary>
+    /// Records that a folder was added by Play (or touched again): it's kept for SearchImportDays without activity.
+    /// A title added by hand stays kept.
     /// </summary>
     public void MarkSearchImport(string dir)
     {
@@ -198,9 +212,26 @@ public sealed partial class CatalogBuilder
                     continue;
                 }
 
-                if (added == DateTime.MaxValue || DateTime.UtcNow - added < TimeSpan.FromDays(days) || HoldsRealMedia(dir) || WasTouched(dir, users))
+                if (added == DateTime.MaxValue || HoldsRealMedia(dir))
                 {
                     continue;
+                }
+
+                var lastActivity = added;
+                var watched = LastWatchedUtc(dir, users);
+                if (watched == DateTime.MaxValue)
+                {
+                    continue; // a favorite is a deliberate keep
+                }
+
+                if (watched is DateTime w && w > lastActivity)
+                {
+                    lastActivity = w;
+                }
+
+                if (DateTime.UtcNow - lastActivity < TimeSpan.FromDays(days))
+                {
+                    continue; // recently played/started, or still being watched
                 }
 
                 var title = TmdbFolder().Replace(Path.GetFileName(dir), string.Empty).Trim();
@@ -271,14 +302,42 @@ public sealed partial class CatalogBuilder
         }
     }
 
-    /// <summary>True if anyone has played, started or favourited the title (for a show: the show or any of its episodes).</summary>
-    private bool WasTouched(string dir, List<Jellyfin.Database.Implementations.Entities.User> users)
+    /// <summary>
+    /// Scheduled hourly clean-up of titles added by Play: removes the ones nobody has watched for SearchImportDays
+    /// (favorites are kept). Does not need catalog sync or TMDB requests.
+    /// </summary>
+    public async Task<List<string>> CleanUpPlayedImportsAsync(CancellationToken ct)
+    {
+        if (!await _running.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            return [];
+        }
+
+        try
+        {
+            var catalogFolders = (Plugin.Instance!.Configuration.Catalogs ?? [])
+                .Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.Library))
+                .Select(c => CanonicalFolder(c.Library))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return await PruneSearchFoldersAsync(catalogFolders, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _running.Release();
+        }
+    }
+
+    /// <summary>
+    /// Last time anyone watched/finished the title (for a show: the show or any of its episodes). Returns
+    /// <see cref="DateTime.MaxValue"/> when someone favorited it, so favorites are never auto-removed.
+    /// </summary>
+    private DateTime? LastWatchedUtc(string dir, List<Jellyfin.Database.Implementations.Entities.User> users)
     {
         var strm = Directory.EnumerateFiles(dir, "*.strm", SearchOption.TopDirectoryOnly).FirstOrDefault();
         var item = strm is not null ? _libraryManager.FindByPath(strm, false) : _libraryManager.FindByPath(dir, true);
         if (item is null)
         {
-            return false; // not in the library, so nobody can have watched it
+            return null; // not in the library, so nobody can have watched it
         }
 
         var items = new List<BaseItem> { item };
@@ -287,7 +346,33 @@ public sealed partial class CatalogBuilder
             items.AddRange(_libraryManager.GetItemList(new InternalItemsQuery { AncestorIds = [item.Id], IncludeItemTypes = [BaseItemKind.Episode], Recursive = true }));
         }
 
-        return users.Any(u => items.Any(i => _userData.GetUserData(u, i) is { } d && (d.Played || d.PlaybackPositionTicks > 0 || d.IsFavorite)));
+        DateTime? last = null;
+        foreach (var user in users)
+        {
+            foreach (var i in items)
+            {
+                if (_userData.GetUserData(user, i) is not { } data)
+                {
+                    continue;
+                }
+
+                if (data.IsFavorite)
+                {
+                    return DateTime.MaxValue;
+                }
+
+                if (data.LastPlayedDate is DateTime played)
+                {
+                    var utc = played.Kind == DateTimeKind.Utc ? played : played.ToUniversalTime();
+                    if (last is null || utc > last)
+                    {
+                        last = utc;
+                    }
+                }
+            }
+        }
+
+        return last;
     }
 
     /// <summary>

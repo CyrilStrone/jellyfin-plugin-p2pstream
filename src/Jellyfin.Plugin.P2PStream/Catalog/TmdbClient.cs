@@ -29,6 +29,19 @@ public sealed record EpisodeInfo(int Number, string Name, DateTime? AirDate);
 
 public sealed record TmdbItem(int Id, string Title, int? Year, bool IsMovie, int VoteCount = 0);
 
+public sealed record TmdbSearchResult(
+    int Id,
+    string Title,
+    string? OriginalTitle,
+    int? Year,
+    bool IsMovie,
+    int VoteCount,
+    string? Overview,
+    string? PosterPath,
+    string? BackdropPath,
+    double? VoteAverage,
+    IReadOnlyList<int> GenreIds);
+
 /// <summary>
 /// Minimal TMDB v3 client. Accepts either a v3 API key or a v4 read access token.
 /// </summary>
@@ -179,6 +192,67 @@ public sealed class TmdbClient
         var j = await GetAsync("search/multi", CatalogLanguage, "include_adult=false&page=1&query=" + Uri.EscapeDataString(query), ct).ConfigureAwait(false);
         return ParseItems(j["results"] as JsonArray, null);
     }
+
+    /// <summary>Searches movies and shows and keeps the fields needed to draw search cards (poster, overview, rating).</summary>
+    public async Task<List<TmdbSearchResult>> SearchRichAsync(string query, CancellationToken ct)
+    {
+        var j = await GetAsync("search/multi", CatalogLanguage, "include_adult=false&page=1&query=" + Uri.EscapeDataString(query), ct).ConfigureAwait(false);
+        var list = new List<TmdbSearchResult>();
+        foreach (var r in j["results"] as JsonArray ?? [])
+        {
+            if (r is null)
+            {
+                continue;
+            }
+
+            var mediaType = (string?)r["media_type"];
+            if (mediaType is not ("movie" or "tv"))
+            {
+                continue;
+            }
+
+            var isMovie = mediaType == "movie";
+            var id = (int?)r["id"] ?? 0;
+            var title = isMovie ? (string?)r["title"] : (string?)r["name"];
+            var original = isMovie ? (string?)r["original_title"] : (string?)r["original_name"];
+            var date = isMovie ? (string?)r["release_date"] : (string?)r["first_air_date"];
+            if (id <= 0 || string.IsNullOrWhiteSpace(title))
+            {
+                continue;
+            }
+
+            var genres = (r["genre_ids"] as JsonArray ?? [])
+                .Select(g => (int?)g ?? 0)
+                .Where(g => g > 0)
+                .ToList();
+            list.Add(new TmdbSearchResult(
+                id,
+                title!,
+                NullIfEmpty(original),
+                Year(date),
+                isMovie,
+                (int?)r["vote_count"] ?? 0,
+                NullIfEmpty((string?)r["overview"]),
+                NullIfEmpty((string?)r["poster_path"]),
+                NullIfEmpty((string?)r["backdrop_path"]),
+                (double?)r["vote_average"],
+                genres));
+        }
+
+        return list;
+    }
+
+    /// <summary>Full movie details (credits, external ids, content ratings, alternative titles appended).</summary>
+    public Task<JsonNode> GetMovieDetailsAsync(int id, string language, CancellationToken ct) =>
+        GetAsync($"movie/{id}", language, "append_to_response=credits,external_ids,content_ratings,alternative_titles", ct);
+
+    /// <summary>Full show details (credits, external ids, content ratings, alternative titles appended).</summary>
+    public Task<JsonNode> GetShowDetailsAsync(int id, string language, CancellationToken ct) =>
+        GetAsync($"tv/{id}", language, "append_to_response=credits,external_ids,content_ratings,alternative_titles", ct);
+
+    /// <summary>Full season details, including episode stills, overviews and runtimes.</summary>
+    public Task<JsonNode> GetSeasonDetailsAsync(int id, int season, string language, CancellationToken ct) =>
+        GetAsync($"tv/{id}/season/{season}", language, string.Empty, ct);
 
     /// <summary>Gets the name of a user-created TMDB list, or null if it can't be read.</summary>
     public async Task<string?> TryGetListNameAsync(string listId, CancellationToken ct)

@@ -249,13 +249,13 @@
                             <div class="p2p-card">
                                 <h3><span class="material-icons">search</span>Jellyfin search</h3>
                                 <label class="checkboxContainer"><input is="emby-checkbox" type="checkbox" data-key="SearchIntegration" /><span>Find any movie or show from Jellyfin's search bar</span></label>
-                                <div class="p2p-desc">When you search, matching titles from TMDB are added to the libraries below, so you can open and play them. A brand-new title can take a few seconds; if it isn't there yet, search again.</div>
-                                <p class="p2p-muted" style="margin:.4em 0 .2em">Where search results go: one of your libraries, or <b>New library...</b>.</p>
+                                <div class="p2p-desc">Searches show movies and TV shows from TMDB as virtual cards with posters. Searching or opening a card adds nothing to your library. Only pressing Play adds the title to the library below (so history and Continue Watching work).</div>
+                                <p class="p2p-muted" style="margin:.4em 0 .2em">Where titles played from search go: one of your libraries, or <b>New library...</b>.</p>
                                 <div id="p2pSearchTable"><p class="p2p-muted">Loading...</p></div>
                                 <div style="height:1em"></div>
                                 <div class="inputContainer">
-                                    <input is="emby-input" type="number" min="0" data-key="SearchImportDays" data-type="int" label="Keep titles added by search for (days, 0 = forever)" />
-                                    <div class="fieldDescription">After this, a title a search added is removed if nobody has played, started or favourited it (checked at each catalog sync). Searching for it again restarts the time. Titles added with "Add any movie or show" are always kept.</div>
+                                    <input is="emby-input" type="number" min="0" data-key="SearchImportDays" data-type="int" label="Remove played titles after (days without watching, 0 = forever)" />
+                                    <div class="fieldDescription">A title is added to the library only when you press Play. If nobody has watched it for this many days (last play of any episode resets the timer; favorite titles are always kept), the next cleanup removes it. Titles added with "Add any movie or show" are always kept.</div>
                                 </div>
                                 <div class="p2p-row" style="align-items:center;margin:.2em 0 .6em">
                                     <button is="emby-button" type="button" class="raised" id="p2pSearchCleanup"><span>Clean up now</span></button>

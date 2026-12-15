@@ -51,9 +51,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddHostedService<Catalog.SearchLibraryHider>();
         serviceCollection.AddSingleton<CatalogBuilder>();
         serviceCollection.AddSingleton<SearchImporter>();
+        serviceCollection.AddSingleton<Virtual.VirtualSearchService>();
         serviceCollection.Configure<MvcOptions>(o =>
         {
-            o.Filters.Add<SearchImportFilter>(-1000); // run before other plugins' search hooks (e.g. Gelato), so matches are added first
+            o.Filters.Add<Virtual.VirtualSearchFilter>(-2000); // virtual TMDB search: no .strm files until Play
             o.Filters.Add<Api.StreamPickerFilter>(); // Version menu on title pages
         });
     }
