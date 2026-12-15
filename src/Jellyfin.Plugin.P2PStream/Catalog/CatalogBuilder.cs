@@ -1,12 +1,17 @@
 using System.Collections.Concurrent;
+using System.Data;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations;
 using MediaBrowser.Controller.Collections;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Library;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using MonoTorrent.Client;
 
@@ -29,6 +34,7 @@ public sealed partial class CatalogBuilder
     private readonly ICollectionManager _collections;
     private readonly IUserManager _users;
     private readonly IUserDataManager _userData;
+    private readonly IServiceProvider _services;
     private readonly ILogger<CatalogBuilder> _logger;
     private readonly SemaphoreSlim _running = new(1, 1);
     private readonly object _importsLock = new();
@@ -43,10 +49,12 @@ public sealed partial class CatalogBuilder
         ICollectionManager collections,
         IUserManager users,
         IUserDataManager userData,
+        IServiceProvider services,
         ILogger<CatalogBuilder> logger)
     {
         _users = users;
         _userData = userData;
+        _services = services;
         _tmdb = tmdb;
         _trakt = trakt;
         _urls = urls;
@@ -197,6 +205,7 @@ public sealed partial class CatalogBuilder
         }
 
         var users = _users.GetUsers().ToList();
+        var membershipProtected = MembershipProtectedIds();
         foreach (var (root, isMovie) in new[] { (FolderFor(SearchImporter.MovieLibrary), true), (FolderFor(SearchImporter.ShowLibrary), false) }
             .DistinctBy(f => f.Item1, StringComparer.OrdinalIgnoreCase))
         {
@@ -224,10 +233,10 @@ public sealed partial class CatalogBuilder
                 }
 
                 var lastActivity = added;
-                var watched = LastWatchedUtc(dir, users);
+                var watched = LastWatchedUtc(dir, users, membershipProtected);
                 if (watched == DateTime.MaxValue)
                 {
-                    continue; // a favorite is a deliberate keep
+                    continue; // a favorite, a collection member or a playlist entry is a deliberate keep
                 }
 
                 if (watched is DateTime w && w > lastActivity)
@@ -341,8 +350,67 @@ public sealed partial class CatalogBuilder
     }
 
     /// <summary>
+    /// Item ids that are members of any collection (BoxSet) or playlist: titles in them are never auto-removed.
+    /// </summary>
+    private HashSet<Guid> MembershipProtectedIds()
+    {
+        var ids = new HashSet<Guid>();
+        try
+        {
+            // Read the links straight from Jellyfin's database: an item loaded through the library manager can carry
+            // an unloaded (empty) LinkedChildren array, which would make every collection/playlist look empty here.
+            var factory = _services.GetService<IDbContextFactory<JellyfinDbContext>>();
+            if (factory is null)
+            {
+                _logger.LogWarning("Collections/playlists protection: database context factory is not available");
+                return ids;
+            }
+
+            using var db = factory.CreateDbContext();
+            var connection = db.Database.GetDbConnection();
+            var wasClosed = connection.State != ConnectionState.Open;
+            if (wasClosed)
+            {
+                connection.Open();
+            }
+
+            try
+            {
+                using var command = connection.CreateCommand();
+                command.CommandText =
+                    "SELECT DISTINCT l.ChildId FROM LinkedChildren l " +
+                    "INNER JOIN BaseItems b ON b.Id = l.ParentId " +
+                    "WHERE b.Type IN ('MediaBrowser.Controller.Entities.Movies.BoxSet', 'MediaBrowser.Controller.Playlists.Playlist')";
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    var value = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture);
+                    if (Guid.TryParse(value, out var id) && id != Guid.Empty)
+                    {
+                        ids.Add(id);
+                    }
+                }
+            }
+            finally
+            {
+                if (wasClosed)
+                {
+                    connection.Close();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Could not read collections/playlists while cleaning up: {Message}", ex.Message);
+        }
+
+        return ids;
+    }
+
+    /// <summary>
     /// Last time anyone watched/finished the title (for a show: the show or any of its episodes). Returns
-    /// <see cref="DateTime.MaxValue"/> when someone favorited it, so favorites are never auto-removed.
+    /// <see cref="DateTime.MaxValue"/> when someone favorited it or it is in a collection or playlist, so those
+    /// titles are never auto-removed.
     /// </summary>
     private BaseItem? FindTitleItem(string dir)
     {
@@ -350,7 +418,7 @@ public sealed partial class CatalogBuilder
         return strm is not null ? _libraryManager.FindByPath(strm, false) : _libraryManager.FindByPath(dir, true);
     }
 
-    private DateTime? LastWatchedUtc(string dir, List<Jellyfin.Database.Implementations.Entities.User> users)
+    private DateTime? LastWatchedUtc(string dir, List<Jellyfin.Database.Implementations.Entities.User> users, ISet<Guid> membershipProtected)
     {
         var item = FindTitleItem(dir);
         if (item is null)
@@ -362,6 +430,11 @@ public sealed partial class CatalogBuilder
         if (item is MediaBrowser.Controller.Entities.TV.Series)
         {
             items.AddRange(_libraryManager.GetItemList(new InternalItemsQuery { AncestorIds = [item.Id], IncludeItemTypes = [BaseItemKind.Episode], Recursive = true }));
+        }
+
+        if (membershipProtected.Contains(item.Id) || items.Any(i => membershipProtected.Contains(i.Id)))
+        {
+            return DateTime.MaxValue; // in a collection or playlist: a deliberate keep
         }
 
         DateTime? last = null;
