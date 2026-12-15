@@ -782,10 +782,11 @@ public sealed partial class VirtualSearchService
     }
 
     /// <summary>
-    /// Current favorite state of an imported catalog item, read through the batch path that falls back to the database.
-    /// Used to correct item pages when Jellyfin's cached item lost its user data after a metadata refresh.
+    /// Current user data (favorite, watched state, resume position) of an imported catalog item, read through the
+    /// batch path that falls back to the database. Used to correct item pages when Jellyfin's cached item lost its
+    /// user data after a metadata refresh (otherwise a page could show stale watched hearts/checkmarks).
     /// </summary>
-    public bool? GetRealFavorite(Guid userId, Guid itemId)
+    public UserItemData? GetRealUserData(Guid userId, Guid itemId)
     {
         try
         {
@@ -804,7 +805,7 @@ public sealed partial class VirtualSearchService
             }
 
             var data = _userData.GetUserDataBatch([item], user);
-            return data.TryGetValue(itemId, out var found) ? found.IsFavorite : null;
+            return data.TryGetValue(itemId, out var found) ? found : null;
         }
         catch (Exception)
         {

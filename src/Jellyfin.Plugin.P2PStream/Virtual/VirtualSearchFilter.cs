@@ -331,9 +331,14 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
                     && realResult.StatusCode is null or 200)
                 {
                     var realViewer = await UserIdAsync(http).ConfigureAwait(false);
-                    if (realViewer is not null && _service.GetRealFavorite(realViewer.Value, realDto.Id) is bool isFavorite)
+                    if (realViewer is not null && _service.GetRealUserData(realViewer.Value, realDto.Id) is { } current)
                     {
-                        realDto.UserData.IsFavorite = isFavorite;
+                        realDto.UserData.IsFavorite = current.IsFavorite;
+                        realDto.UserData.Played = current.Played;
+                        realDto.UserData.PlayCount = current.PlayCount;
+                        realDto.UserData.PlaybackPositionTicks = current.PlaybackPositionTicks;
+                        realDto.UserData.LastPlayedDate = current.LastPlayedDate;
+                        realDto.UserData.Rating = current.Rating;
                     }
                 }
 
