@@ -347,11 +347,29 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             return;
         }
 
-        // A title that is already in the library (imported by Play or favorite) is shown as its real library item;
-        // don't add a second, virtual card for it.
+        // Don't add a virtual card for a title this same answer already has as a real library item. If Jellyfin's own
+        // search missed an imported title (e.g. "Дневники вампиров" vs the stored "Дневники вампира"), the virtual
+        // card still appears, so the title remains findable.
+        var realTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static string TitleKey(string? name, int? year) => (name ?? string.Empty).Trim() + "|" + (year?.ToString() ?? string.Empty);
+        if (isHints && result.Value is SearchHintResult realHints)
+        {
+            foreach (var hint in realHints.SearchHints)
+            {
+                realTitles.Add(TitleKey(hint.Name, hint.ProductionYear));
+            }
+        }
+        else if (!isHints && result.Value is QueryResult<BaseItemDto> realQuery)
+        {
+            foreach (var item in realQuery.Items ?? [])
+            {
+                realTitles.Add(TitleKey(item.Name, item.ProductionYear));
+            }
+        }
+
         var picked = found
             .Where(r => (r.IsMovie && wantsMovie) || (!r.IsMovie && wantsShow))
-            .Where(r => !_service.IsImported(new VirtualRef(r.IsMovie ? VirtualKind.Movie : VirtualKind.Series, r.Id)))
+            .Where(r => !realTitles.Contains(TitleKey(r.Title, r.Year)))
             .ToList();
         if (picked.Count == 0)
         {
@@ -421,6 +439,7 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
         }
 
         var playUserId = await UserIdAsync(context.HttpContext).ConfigureAwait(false);
+        _service.Prewarm(requestedRef, releaseId);
         var imported = await _service.EnsurePlayImportAsync(requestedRef, virtualItemId, context.HttpContext.RequestAborted, playUserId).ConfigureAwait(false);
         if (imported is null)
         {

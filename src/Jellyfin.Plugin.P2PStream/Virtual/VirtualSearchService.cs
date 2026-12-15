@@ -37,6 +37,7 @@ public sealed partial class VirtualSearchService
 
     private readonly TmdbClient _tmdb;
     private readonly StreamOptions _options;
+    private readonly StreamResolver _resolver;
     private readonly StreamUrlBuilder _urls;
     private readonly CatalogBuilder _catalog;
     private readonly LibrarySetup _libraries;
@@ -59,6 +60,7 @@ public sealed partial class VirtualSearchService
     public VirtualSearchService(
         TmdbClient tmdb,
         StreamOptions options,
+        StreamResolver resolver,
         StreamUrlBuilder urls,
         CatalogBuilder catalog,
         LibrarySetup libraries,
@@ -70,6 +72,7 @@ public sealed partial class VirtualSearchService
     {
         _tmdb = tmdb;
         _options = options;
+        _resolver = resolver;
         _urls = urls;
         _catalog = catalog;
         _libraries = libraries;
@@ -107,20 +110,60 @@ public sealed partial class VirtualSearchService
             return hit.Results;
         }
 
-        var raw = await _tmdb.SearchRichAsync(term.Trim(), ct).ConfigureAwait(false);
-        // TMDB's own order can push a franchise's later films (e.g. Deathly Hallows) below minor spin-offs; the most
-        // voted titles are the ones people searching for the franchise mean.
-        var good = raw.Where(r => r.VoteCount >= MinVotes)
-            .OrderByDescending(r => r.VoteCount)
-            .ThenByDescending(r => r.VoteAverage ?? 0)
-            .ToList();
-        var existing = await ExistingIdsAsync(ct).ConfigureAwait(false);
-        var movies = good.Where(r => r.IsMovie && !existing.Movies.Contains(r.Id)).Take(MaxMovies).ToList();
-        var shows = good.Where(r => !r.IsMovie && !existing.Shows.Contains(r.Id)).Take(MaxShows).ToList();
+        var query = term.Trim();
+        var raw = await _tmdb.SearchRichAsync(query, ct).ConfigureAwait(false);
+        var good = GoodResults(raw);
+        if (good.Count == 0)
+        {
+            // Russian queries typed in a different case ending ("Дневники вампиров" vs "Дневники вампира") find nothing
+            // on TMDB; retry with the last word shortened to its stem before giving up.
+            foreach (var fallback in FallbackQueries(query))
+            {
+                var retry = await _tmdb.SearchRichAsync(fallback, ct).ConfigureAwait(false);
+                good = GoodResults(retry);
+                if (good.Count > 0)
+                {
+                    break;
+                }
+            }
+        }
+
+        // Virtual results are de-duplicated against the real items in this same search answer (see the filter), not
+        // hidden just because the title was imported earlier: Jellyfin's own search may miss an imported title for a
+        // differently inflected query ("Дневники вампиров" vs "Дневники вампира").
+        var movies = good.Where(r => r.IsMovie).Take(MaxMovies).ToList();
+        var shows = good.Where(r => !r.IsMovie).Take(MaxShows).ToList();
         var result = movies.Concat(shows).ToList();
         _searchCache[key] = new SearchCacheEntry(DateTime.UtcNow, result);
         _logger.LogInformation("Virtual search {Term}: {Movies} movies, {Shows} shows", term, movies.Count, shows.Count);
         return result;
+    }
+
+    // TMDB's own order can push a franchise's later films (e.g. Deathly Hallows) below minor spin-offs; the most
+    // voted titles are the ones people searching for the franchise mean.
+    private static List<TmdbSearchResult> GoodResults(IEnumerable<TmdbSearchResult> raw) =>
+        raw.Where(r => r.VoteCount >= MinVotes)
+            .OrderByDescending(r => r.VoteCount)
+            .ThenByDescending(r => r.VoteAverage ?? 0)
+            .ToList();
+
+    private static IEnumerable<string> FallbackQueries(string query)
+    {
+        var words = query.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0)
+        {
+            yield break;
+        }
+
+        var last = words[^1];
+        for (var cut = 1; cut <= 3 && last.Length - cut >= 3; cut++)
+        {
+            var candidate = string.Join(' ', words[..^1].Append(last[..^cut]));
+            if (candidate.Length >= 2 && !string.Equals(candidate, query, StringComparison.OrdinalIgnoreCase))
+            {
+                yield return candidate;
+            }
+        }
     }
 
     public BaseItemDto ToSearchDto(TmdbSearchResult r, Guid? userId = null)
@@ -256,6 +299,18 @@ public sealed partial class VirtualSearchService
 
         dto.ProviderIds = ids;
         ApplyImages(dto, r, poster, backdrop);
+
+        // Opening a show starts loading its first regular episode, so Play on the show page doesn't wait for the torrent.
+        var firstSeason = (j["seasons"] as JsonArray ?? [])
+            .Select(s => (int?)s?["season_number"] ?? 0)
+            .Where(n => n > 0)
+            .DefaultIfEmpty(0)
+            .Min();
+        if (firstSeason > 0)
+        {
+            Prewarm(new VirtualRef(VirtualKind.Episode, r.TmdbId, firstSeason, 1));
+        }
+
         // Series/Season pages don't have playable sources: leave MediaSources null (an empty array makes Jellyfin
         // Web's track selector read a[0].Id of an empty list).
         return dto;
@@ -357,11 +412,13 @@ public sealed partial class VirtualSearchService
         var showName = Text(show, "name") ?? "Show";
         var showPoster = Text(show, "poster_path");
         var showBackdrop = Text(show, "backdrop_path");
-        var seasons = seasonNumber is > -1
-            ? [seasonNumber.Value]
+        // Season 0 is TMDB's "Specials": don't list it among the show's normal episodes (the TV app's Play button
+        // takes the first episode from this list, and S00E01 has no torrents).
+        var seasons = seasonNumber is int requestedSeason
+            ? [requestedSeason]
             : (show["seasons"] as JsonArray ?? [])
                 .Select(s => (int?)s?["season_number"] ?? -1)
-                .Where(n => n >= 0)
+                .Where(n => n > 0)
                 .OrderBy(n => n)
                 .ToList();
         var result = new List<BaseItemDto>();
@@ -432,6 +489,13 @@ public sealed partial class VirtualSearchService
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning("Virtual page {Ref}: could not load releases: {Message}", r, ex.Message);
+        }
+
+        // Like a real library title page, start loading the top release as soon as the page is opened, so pressing
+        // Play on a virtual card doesn't make the TV app wait for the torrent to start from scratch (and time out).
+        if (releases.Count > 0)
+        {
+            _resolver.Prewarm(mediaRequest, race: true);
         }
 
         var list = new List<MediaSourceInfo>();
@@ -557,6 +621,7 @@ public sealed partial class VirtualSearchService
                 var episodes = await _tmdb.GetSeasonAsync(r.TmdbId, season, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
                 var ep = episodes.FirstOrDefault()?.Number ?? 1;
                 var epRef = new VirtualRef(VirtualKind.Episode, r.TmdbId, season, ep);
+                Prewarm(epRef);
                 imported = await ImportEpisodeAsync(epRef, r.ToGuid(), ct).ConfigureAwait(false);
                 if (imported is { } ok)
                 {
@@ -576,6 +641,22 @@ public sealed partial class VirtualSearchService
         }
 
         return imported;
+    }
+
+    /// <summary>Starts loading a virtual title's release now (e.g. while Play is importing the real item).</summary>
+    public void Prewarm(VirtualRef r, string? releaseId = null)
+    {
+        try
+        {
+            if (r.ToMediaRequest() is { } mediaRequest)
+            {
+                _resolver.Prewarm(mediaRequest, releaseId: releaseId, race: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Could not pre-load {Ref}: {Message}", r, ex.Message);
+        }
     }
 
     // ------------------------------------------------------------------ virtual favorites
