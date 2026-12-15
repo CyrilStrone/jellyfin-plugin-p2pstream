@@ -1,11 +1,13 @@
 using System.Reflection;
 using Jellyfin.Plugin.P2PStream.Api;
+using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Search;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.P2PStream.Virtual;
@@ -71,6 +73,32 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
         if (IsSessionPlayingPath(segments) && TryRewriteSessionItem(context))
         {
             await next().ConfigureAwait(false);
+            return;
+        }
+
+        // Swiftfin marks a virtual title favorite through /UserFavoriteItems/{itemId} (POST/DELETE) — Jellyfin itself
+        // would return 404 for an id that isn't in its database. Keep virtual favorites per user in the plugin.
+        if ((HttpMethods.IsPost(method) || HttpMethods.IsDelete(method)) && TryGetFavoriteItemId(segments, out var favoriteIdText)
+            && Guid.TryParse(favoriteIdText, out var favoriteGuid) && VirtualRef.TryDecode(favoriteGuid, out var favoriteRef))
+        {
+            var favoriteUserId = await UserIdAsync(http).ConfigureAwait(false);
+            if (favoriteUserId is null)
+            {
+                context.Result = new UnauthorizedResult();
+                return;
+            }
+
+            var favorite = HttpMethods.IsPost(method);
+            _service.SetFavorite(favoriteUserId.Value, favoriteGuid, favorite);
+            _logger.LogInformation("Virtual favorite set to {Favorite} for {ItemId} by {UserId}", favorite, favoriteGuid, favoriteUserId);
+            var favoriteDto = await _service.GetItemAsync(favoriteRef, http.RequestAborted, favoriteUserId).ConfigureAwait(false);
+            var favoriteData = favoriteDto?.UserData ?? new UserItemDataDto
+            {
+                ItemId = favoriteGuid,
+                Key = favoriteGuid.ToString("N"),
+                IsFavorite = favorite
+            };
+            context.Result = new ObjectResult(favoriteData) { StatusCode = 200 };
             return;
         }
 
@@ -179,7 +207,8 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
 
                 if (tail.Count == 0 && HttpMethods.IsGet(method))
                 {
-                    var dto = await _service.GetItemAsync(itemRef, http.RequestAborted).ConfigureAwait(false);
+                    var viewerId = await UserIdAsync(http).ConfigureAwait(false);
+                    var dto = await _service.GetItemAsync(itemRef, http.RequestAborted, viewerId).ConfigureAwait(false);
                     context.Result = dto is null ? new NotFoundResult() : new ObjectResult(dto) { StatusCode = 200 };
                     return;
                 }
@@ -221,7 +250,7 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
                         return;
                     }
 
-                    if (sub is "similar" or "collections" or "intros")
+                    if (sub is "similar" or "collections" or "intros" or "localtrailers" or "specialfeatures")
                     {
                         context.Result = new ObjectResult(new QueryResult<BaseItemDto>(0, 0, Array.Empty<BaseItemDto>())) { StatusCode = 200 };
                         return;
@@ -245,7 +274,8 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
                 && tail.Count == 0 && HttpMethods.IsGet(method))
             {
                 // Apps look a chosen version up as an item before playing; answer with the virtual title it belongs to.
-                var dto = await _service.GetItemAsync(ownerRef, http.RequestAborted).ConfigureAwait(false);
+                var ownerViewer = await UserIdAsync(http).ConfigureAwait(false);
+                var dto = await _service.GetItemAsync(ownerRef, http.RequestAborted, ownerViewer).ConfigureAwait(false);
                 if (dto is not null)
                 {
                     var chosenSource = dto.MediaSources?.FirstOrDefault(s => string.Equals(s.Id, itemGuid.ToString("N"), StringComparison.OrdinalIgnoreCase));
@@ -290,6 +320,7 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             return;
         }
 
+        var searchUserId = QueryUserId(request);
         if (isHints)
         {
             if (result.Value is SearchHintResult hints)
@@ -303,7 +334,7 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
 
         if (result.Value is QueryResult<BaseItemDto> query)
         {
-            var combined = (query.Items ?? []).Concat(picked.Select(_service.ToSearchDto)).ToList();
+            var combined = (query.Items ?? []).Concat(picked.Select(r => _service.ToSearchDto(r, searchUserId))).ToList();
             if (combined.Count == (query.Items?.Count ?? 0))
             {
                 return;
@@ -345,7 +376,8 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             }
         }
 
-        var imported = await _service.EnsurePlayImportAsync(requestedRef, virtualItemId, context.HttpContext.RequestAborted).ConfigureAwait(false);
+        var playUserId = await UserIdAsync(context.HttpContext).ConfigureAwait(false);
+        var imported = await _service.EnsurePlayImportAsync(requestedRef, virtualItemId, context.HttpContext.RequestAborted, playUserId).ConfigureAwait(false);
         if (imported is null)
         {
             return false;
@@ -441,6 +473,44 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
     }
 
     // ------------------------------------------------------------------ path helpers
+
+    private static bool TryGetFavoriteItemId(string[] segments, out string itemId)
+    {
+        itemId = string.Empty;
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (string.Equals(segments[i], "UserFavoriteItems", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[i], "FavoriteItems", StringComparison.OrdinalIgnoreCase))
+            {
+                itemId = segments[i + 1];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Guid? QueryUserId(HttpRequest request) =>
+        Guid.TryParse(request.Query["userId"].ToString(), out var userId) ? userId : null;
+
+    private async Task<Guid?> UserIdAsync(HttpContext http)
+    {
+        var fromQuery = QueryUserId(http.Request);
+        if (fromQuery is not null)
+        {
+            return fromQuery;
+        }
+
+        try
+        {
+            var auth = http.RequestServices.GetService<IAuthorizationContext>();
+            return auth is null ? null : (await auth.GetAuthorizationInfo(http).ConfigureAwait(false)).User?.Id;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
 
     private static bool TryGetSearchTerm(HttpRequest request, out string term, out bool isHints)
     {

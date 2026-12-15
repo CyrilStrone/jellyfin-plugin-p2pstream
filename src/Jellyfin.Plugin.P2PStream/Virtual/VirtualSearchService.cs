@@ -41,8 +41,12 @@ public sealed partial class VirtualSearchService
     private readonly CatalogBuilder _catalog;
     private readonly LibrarySetup _libraries;
     private readonly ILibraryManager _libraryManager;
+    private readonly IUserManager _users;
+    private readonly IUserDataManager _userData;
     private readonly IApplicationPaths _paths;
     private string? _serverId;
+    private readonly Dictionary<Guid, HashSet<Guid>> _favorites;
+    private readonly object _favoritesLock = new();
     private readonly ILogger<VirtualSearchService> _logger;
 
     private readonly ConcurrentDictionary<string, SearchCacheEntry> _searchCache = new(StringComparer.OrdinalIgnoreCase);
@@ -59,6 +63,8 @@ public sealed partial class VirtualSearchService
         CatalogBuilder catalog,
         LibrarySetup libraries,
         ILibraryManager libraryManager,
+        IUserManager users,
+        IUserDataManager userData,
         IApplicationPaths paths,
         ILogger<VirtualSearchService> logger)
     {
@@ -68,9 +74,12 @@ public sealed partial class VirtualSearchService
         _catalog = catalog;
         _libraries = libraries;
         _libraryManager = libraryManager;
+        _users = users;
+        _userData = userData;
         _paths = paths;
         _logger = logger;
         _imports = LoadImports();
+        _favorites = LoadFavorites();
     }
 
     private sealed record SearchCacheEntry(DateTime At, List<TmdbSearchResult> Results);
@@ -109,11 +118,11 @@ public sealed partial class VirtualSearchService
         return result;
     }
 
-    public BaseItemDto ToSearchDto(TmdbSearchResult r)
+    public BaseItemDto ToSearchDto(TmdbSearchResult r, Guid? userId = null)
     {
         var reference = new VirtualRef(r.IsMovie ? VirtualKind.Movie : VirtualKind.Series, r.Id);
         RememberPaths(reference, r.PosterPath, r.BackdropPath, null);
-        var dto = NewDto(reference, r.Title, r.OriginalTitle, r.Overview, r.Year, r.VoteAverage, r.IsMovie ? BaseItemKind.Movie : BaseItemKind.Series);
+        var dto = NewDto(reference, r.Title, r.OriginalTitle, r.Overview, r.Year, r.VoteAverage, r.IsMovie ? BaseItemKind.Movie : BaseItemKind.Series, userId);
         if (r.IsMovie)
         {
             dto.IsMovie = true;
@@ -155,31 +164,31 @@ public sealed partial class VirtualSearchService
 
     // ------------------------------------------------------------------ details
 
-    public async Task<BaseItemDto?> GetItemAsync(VirtualRef r, CancellationToken ct)
+    public async Task<BaseItemDto?> GetItemAsync(VirtualRef r, CancellationToken ct, Guid? userId = null)
     {
         switch (r.Kind)
         {
             case VirtualKind.Movie:
-                return await MovieDtoAsync(r, ct).ConfigureAwait(false);
+                return await MovieDtoAsync(r, ct, userId).ConfigureAwait(false);
             case VirtualKind.Series:
-                return await SeriesDtoAsync(r, ct).ConfigureAwait(false);
+                return await SeriesDtoAsync(r, ct, userId).ConfigureAwait(false);
             case VirtualKind.Season:
-                return await SeasonDtoAsync(r, ct).ConfigureAwait(false);
+                return await SeasonDtoAsync(r, ct, userId).ConfigureAwait(false);
             case VirtualKind.Episode:
-                return await EpisodeDtoAsync(r, ct).ConfigureAwait(false);
+                return await EpisodeDtoAsync(r, ct, userId).ConfigureAwait(false);
             default:
                 return null;
         }
     }
 
-    private async Task<BaseItemDto> MovieDtoAsync(VirtualRef r, CancellationToken ct)
+    private async Task<BaseItemDto> MovieDtoAsync(VirtualRef r, CancellationToken ct, Guid? userId)
     {
         var j = await _tmdb.GetMovieDetailsAsync(r.TmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var title = Text(j, "title") ?? Text(j, "original_title") ?? "Movie";
         var poster = Text(j, "poster_path");
         var backdrop = Text(j, "backdrop_path");
         RememberPaths(r, poster, backdrop, null);
-        var dto = NewDto(r, title, Text(j, "original_title"), Text(j, "overview"), Year(Text(j, "release_date")), Double(j, "vote_average"), BaseItemKind.Movie);
+        var dto = NewDto(r, title, Text(j, "original_title"), Text(j, "overview"), Year(Text(j, "release_date")), Double(j, "vote_average"), BaseItemKind.Movie, userId);
         dto.IsMovie = true;
         dto.IsSeries = false;
         dto.PremiereDate = ParseDate(Text(j, "release_date"));
@@ -203,14 +212,14 @@ public sealed partial class VirtualSearchService
         return dto;
     }
 
-    private async Task<BaseItemDto> SeriesDtoAsync(VirtualRef r, CancellationToken ct)
+    private async Task<BaseItemDto> SeriesDtoAsync(VirtualRef r, CancellationToken ct, Guid? userId)
     {
         var j = await _tmdb.GetShowDetailsAsync(r.TmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var title = Text(j, "name") ?? Text(j, "original_name") ?? "Show";
         var poster = Text(j, "poster_path");
         var backdrop = Text(j, "backdrop_path");
         RememberPaths(r, poster, backdrop, null);
-        var dto = NewDto(r, title, Text(j, "original_name"), Text(j, "overview"), Year(Text(j, "first_air_date")), Double(j, "vote_average"), BaseItemKind.Series);
+        var dto = NewDto(r, title, Text(j, "original_name"), Text(j, "overview"), Year(Text(j, "first_air_date")), Double(j, "vote_average"), BaseItemKind.Series, userId);
         dto.IsSeries = true;
         dto.IsMovie = false;
         dto.IsFolder = true;
@@ -247,7 +256,7 @@ public sealed partial class VirtualSearchService
         return dto;
     }
 
-    private async Task<BaseItemDto?> SeasonDtoAsync(VirtualRef r, CancellationToken ct)
+    private async Task<BaseItemDto?> SeasonDtoAsync(VirtualRef r, CancellationToken ct, Guid? userId)
     {
         var show = await _tmdb.GetShowDetailsAsync(r.TmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var seasonNode = (show["seasons"] as JsonArray ?? [])
@@ -256,7 +265,7 @@ public sealed partial class VirtualSearchService
         var backdrop = Text(show, "backdrop_path");
         RememberPaths(r, poster, backdrop, null);
         var name = Text(seasonNode, "name") ?? (r.Season == 0 ? "Specials" : "Season " + r.Season.ToString(CultureInfo.InvariantCulture));
-        var dto = NewDto(r, name, null, Text(seasonNode, "overview"), Year(Text(seasonNode, "air_date")), null, BaseItemKind.Season);
+        var dto = NewDto(r, name, null, Text(seasonNode, "overview"), Year(Text(seasonNode, "air_date")), null, BaseItemKind.Season, userId);
         dto.IndexNumber = r.Season;
         dto.ParentIndexNumber = null;
         dto.SeriesId = new VirtualRef(VirtualKind.Series, r.TmdbId).ToGuid();
@@ -270,7 +279,7 @@ public sealed partial class VirtualSearchService
         return dto;
     }
 
-    private async Task<BaseItemDto?> EpisodeDtoAsync(VirtualRef r, CancellationToken ct)
+    private async Task<BaseItemDto?> EpisodeDtoAsync(VirtualRef r, CancellationToken ct, Guid? userId)
     {
         var season = await _tmdb.GetSeasonDetailsAsync(r.TmdbId, r.Season, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var show = await _tmdb.GetShowDetailsAsync(r.TmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
@@ -288,7 +297,7 @@ public sealed partial class VirtualSearchService
         var title = Text(show, "name") ?? Text(season, "name") ?? "Show";
         var epName = Text(epNode, "name") ?? $"Episode {r.Episode}";
         var seasonName = Text(season, "name") ?? "Season " + r.Season.ToString(CultureInfo.InvariantCulture);
-        var dto = NewDto(r, epName, null, Text(epNode, "overview"), Year(Text(epNode, "air_date")), Double(epNode, "vote_average"), BaseItemKind.Episode);
+        var dto = NewDto(r, epName, null, Text(epNode, "overview"), Year(Text(epNode, "air_date")), Double(epNode, "vote_average"), BaseItemKind.Episode, userId);
         dto.IndexNumber = r.Episode;
         dto.ParentIndexNumber = r.Season;
         dto.SeriesId = new VirtualRef(VirtualKind.Series, r.TmdbId).ToGuid();
@@ -308,7 +317,7 @@ public sealed partial class VirtualSearchService
         return dto;
     }
 
-    public async Task<List<BaseItemDto>> GetSeasonsAsync(int tmdbId, CancellationToken ct)
+    public async Task<List<BaseItemDto>> GetSeasonsAsync(int tmdbId, CancellationToken ct, Guid? userId = null)
     {
         var show = await _tmdb.GetShowDetailsAsync(tmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var result = new List<BaseItemDto>();
@@ -321,7 +330,7 @@ public sealed partial class VirtualSearchService
             var name = Text(s, "name") ?? "Season " + num.ToString(CultureInfo.InvariantCulture);
             var poster = Text(s, "poster_path") ?? Text(show, "poster_path");
             RememberPaths(reference, poster, Text(show, "backdrop_path"), null);
-            var dto = NewDto(reference, name, null, Text(s, "overview"), Year(Text(s, "air_date")), null, BaseItemKind.Season);
+            var dto = NewDto(reference, name, null, Text(s, "overview"), Year(Text(s, "air_date")), null, BaseItemKind.Season, userId);
             dto.IndexNumber = num;
             dto.SeriesId = seriesGuid;
             dto.ParentId = seriesGuid;
@@ -337,7 +346,7 @@ public sealed partial class VirtualSearchService
         return result;
     }
 
-    public async Task<List<BaseItemDto>> GetEpisodesAsync(int tmdbId, int? seasonNumber, CancellationToken ct)
+    public async Task<List<BaseItemDto>> GetEpisodesAsync(int tmdbId, int? seasonNumber, CancellationToken ct, Guid? userId = null)
     {
         var show = await _tmdb.GetShowDetailsAsync(tmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var showName = Text(show, "name") ?? "Show";
@@ -369,7 +378,7 @@ public sealed partial class VirtualSearchService
                 var still = Text(e, "still_path");
                 RememberPaths(reference, still ?? showPoster, showBackdrop, still);
                 var epName = Text(e, "name") ?? $"Episode {epNum}";
-                var dto = NewDto(reference, epName, null, Text(e, "overview"), Year(Text(e, "air_date")), Double(e, "vote_average"), BaseItemKind.Episode);
+                var dto = NewDto(reference, epName, null, Text(e, "overview"), Year(Text(e, "air_date")), Double(e, "vote_average"), BaseItemKind.Episode, userId);
                 dto.IndexNumber = epNum;
                 dto.ParentIndexNumber = seasonNum;
                 dto.SeriesId = seriesGuid;
@@ -516,22 +525,27 @@ public sealed partial class VirtualSearchService
         }
     }
 
-    public async Task<(Guid RealId, string Dir)?> EnsurePlayImportAsync(VirtualRef r, Guid requestedId, CancellationToken ct)
+    public async Task<(Guid RealId, string Dir)?> EnsurePlayImportAsync(VirtualRef r, Guid requestedId, CancellationToken ct, Guid? userId = null)
     {
         if (_imports.TryGetValue(requestedId, out var known) && _libraryManager.GetItemById(known.RealId) is not null)
         {
             _catalog.MarkSearchImport(known.Dir);
             _imports[requestedId] = known with { At = DateTime.UtcNow };
             SaveImports();
+            TransferFavorite(requestedId, known.RealId, userId);
+            TransferFavorite(r.ToGuid(), known.RealId, userId);
             return (known.RealId, known.Dir);
         }
 
+        (Guid RealId, string Dir)? imported;
         switch (r.Kind)
         {
             case VirtualKind.Movie:
-                return await ImportMovieAsync(r, requestedId, ct).ConfigureAwait(false);
+                imported = await ImportMovieAsync(r, requestedId, ct).ConfigureAwait(false);
+                break;
             case VirtualKind.Episode:
-                return await ImportEpisodeAsync(r, requestedId, ct).ConfigureAwait(false);
+                imported = await ImportEpisodeAsync(r, requestedId, ct).ConfigureAwait(false);
+                break;
             case VirtualKind.Series:
             {
                 var show = await _tmdb.GetShowAsync(r.TmdbId, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
@@ -539,17 +553,132 @@ public sealed partial class VirtualSearchService
                 var episodes = await _tmdb.GetSeasonAsync(r.TmdbId, season, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
                 var ep = episodes.FirstOrDefault()?.Number ?? 1;
                 var epRef = new VirtualRef(VirtualKind.Episode, r.TmdbId, season, ep);
-                var imported = await ImportEpisodeAsync(epRef, r.ToGuid(), ct).ConfigureAwait(false);
+                imported = await ImportEpisodeAsync(epRef, r.ToGuid(), ct).ConfigureAwait(false);
                 if (imported is { } ok)
                 {
                     RecordImport(requestedId, ok.RealId, ok.Dir);
                     RecordImport(r.ToGuid(), ok.RealId, ok.Dir);
                 }
 
-                return imported;
+                break;
             }
             default:
                 return null;
+        }
+
+        if (imported is { } result)
+        {
+            TransferFavorite(requestedId, result.RealId, userId);
+            TransferFavorite(r.ToGuid(), result.RealId, userId);
+        }
+
+        return imported;
+    }
+
+    // ------------------------------------------------------------------ virtual favorites
+
+    public bool IsFavorite(Guid? userId, Guid itemId)
+    {
+        if (userId is null)
+        {
+            return false;
+        }
+
+        lock (_favoritesLock)
+        {
+            return _favorites.TryGetValue(userId.Value, out var set) && set.Contains(itemId);
+        }
+    }
+
+    public bool SetFavorite(Guid userId, Guid itemId, bool favorite)
+    {
+        lock (_favoritesLock)
+        {
+            if (!_favorites.TryGetValue(userId, out var set))
+            {
+                if (!favorite)
+                {
+                    return false;
+                }
+
+                set = [];
+                _favorites[userId] = set;
+            }
+
+            var changed = favorite ? set.Add(itemId) : set.Remove(itemId);
+            if (changed)
+            {
+                SaveFavoritesLocked();
+            }
+
+            return favorite;
+        }
+    }
+
+    private Dictionary<Guid, HashSet<Guid>> LoadFavorites()
+    {
+        try
+        {
+            if (File.Exists(FavoritesFile)
+                && JsonSerializer.Deserialize<Dictionary<Guid, HashSet<Guid>>>(File.ReadAllText(FavoritesFile)) is { } data)
+            {
+                return data;
+            }
+        }
+        catch (Exception)
+        {
+            // A broken file only means virtual favorites start empty.
+        }
+
+        return [];
+    }
+
+    private static string FavoritesFile => Path.Combine(Plugin.Instance!.DataFolderPath, "virtual-favorites.json");
+
+    private void SaveFavoritesLocked()
+    {
+        try
+        {
+            var path = FavoritesFile;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var data = _favorites.Where(kv => kv.Value.Count > 0).ToDictionary(kv => kv.Key, kv => kv.Value);
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(data));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch (Exception)
+        {
+            // Not critical; the in-memory state still works until restart.
+        }
+    }
+
+    /// <summary>A virtual title favorited before Play becomes a favorite of the real library item imported on Play.</summary>
+    private void TransferFavorite(Guid virtualId, Guid realId, Guid? userId)
+    {
+        if (userId is null || !IsFavorite(userId, virtualId))
+        {
+            return;
+        }
+
+        try
+        {
+            var user = _users.GetUserById(userId.Value);
+            var item = _libraryManager.GetItemById(realId);
+            if (user is null || item is null)
+            {
+                return;
+            }
+
+            var data = _userData.GetUserData(user, item);
+            if (data is not null && !data.IsFavorite)
+            {
+                data.IsFavorite = true;
+                _userData.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserData, CancellationToken.None);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Could not transfer favorite for {RealId}: {Message}", realId, ex.Message);
         }
     }
 
@@ -855,7 +984,7 @@ public sealed partial class VirtualSearchService
         return 0;
     }
 
-    private BaseItemDto NewDto(VirtualRef r, string name, string? originalTitle, string? overview, int? year, double? rating, BaseItemKind type)
+    private BaseItemDto NewDto(VirtualRef r, string name, string? originalTitle, string? overview, int? year, double? rating, BaseItemKind type, Guid? userId = null)
     {
         var id = r.ToGuid();
         var dto = new BaseItemDto
@@ -882,7 +1011,7 @@ public sealed partial class VirtualSearchService
                 Played = false,
                 PlayCount = 0,
                 PlaybackPositionTicks = 0,
-                IsFavorite = false
+                IsFavorite = IsFavorite(userId, id)
             }
         };
         if (r.Kind == VirtualKind.Episode)
