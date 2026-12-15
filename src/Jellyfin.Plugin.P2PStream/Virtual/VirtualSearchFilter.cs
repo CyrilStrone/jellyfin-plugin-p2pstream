@@ -83,27 +83,59 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             return;
         }
 
+        // Swiftfin opens a series/season with GET /Items?parentId=<virtual id>&includeItemTypes=Season (or Episode).
+        // Jellyfin's own ItemsController rejects a parent id that isn't in its database, so answer it virtually.
+        if (HttpMethods.IsGet(method) && path.EndsWith("/Items", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParse(http.Request.Query["parentId"].ToString(), out var parentGuid)
+            && VirtualRef.TryDecode(parentGuid, out var parentRef))
+        {
+            if (parentRef.Kind == VirtualKind.Series)
+            {
+                var include = http.Request.Query["includeItemTypes"].ToString();
+                if (include.Contains("Episode", StringComparison.OrdinalIgnoreCase) && !include.Contains("Season", StringComparison.OrdinalIgnoreCase))
+                {
+                    var allEpisodes = await _service.GetEpisodesAsync(parentRef.TmdbId, null, http.RequestAborted).ConfigureAwait(false);
+                    context.Result = new ObjectResult(new QueryResult<BaseItemDto>(0, allEpisodes.Count, allEpisodes)) { StatusCode = 200 };
+                    return;
+                }
+
+                var seasons = await _service.GetSeasonsAsync(parentRef.TmdbId, http.RequestAborted).ConfigureAwait(false);
+                context.Result = new ObjectResult(new QueryResult<BaseItemDto>(0, seasons.Count, seasons)) { StatusCode = 200 };
+                return;
+            }
+
+            if (parentRef.Kind == VirtualKind.Season)
+            {
+                var seasonEpisodes = await _service.GetEpisodesAsync(parentRef.TmdbId, parentRef.Season, http.RequestAborted).ConfigureAwait(false);
+                context.Result = new ObjectResult(new QueryResult<BaseItemDto>(0, seasonEpisodes.Count, seasonEpisodes)) { StatusCode = 200 };
+                return;
+            }
+
+            context.Result = new ObjectResult(new QueryResult<BaseItemDto>(0, 0, Array.Empty<BaseItemDto>())) { StatusCode = 200 };
+            return;
+        }
+
         // /Shows/{seriesId}/Seasons and /Shows/{seriesId}/Episodes
         if (HttpMethods.IsGet(method) && TryGetSeriesId(segments, out var seriesSegment, out var seriesId, out var showAction))
         {
-            if (VirtualRef.TryDecode(seriesId, out var seriesRef) && seriesRef.Kind == VirtualKind.Series)
+            if (VirtualRef.TryDecode(seriesId, out var seriesRef))
             {
-                if (showAction == "Seasons")
+                if (showAction == "Seasons" && seriesRef.Kind == VirtualKind.Series)
                 {
                     var seasons = await _service.GetSeasonsAsync(seriesRef.TmdbId, http.RequestAborted).ConfigureAwait(false);
                     context.Result = new ObjectResult(new QueryResult<BaseItemDto>(0, seasons.Count, seasons)) { StatusCode = 200 };
                     return;
                 }
 
-                if (showAction == "Episodes")
+                if (showAction == "Episodes" && seriesRef.Kind is VirtualKind.Series or VirtualKind.Season)
                 {
-                    int? seasonNumber = null;
+                    int? seasonNumber = seriesRef.Kind == VirtualKind.Season ? seriesRef.Season : null;
                     var seasonIdText = http.Request.Query["seasonId"].ToString();
-                    if (Guid.TryParse(seasonIdText, out var seasonGuid) && VirtualRef.TryDecode(seasonGuid, out var seasonRef) && seasonRef.Kind == VirtualKind.Season)
+                    if (seasonNumber is null && Guid.TryParse(seasonIdText, out var seasonGuid) && VirtualRef.TryDecode(seasonGuid, out var seasonRef) && seasonRef.Kind == VirtualKind.Season)
                     {
                         seasonNumber = seasonRef.Season;
                     }
-                    else if (int.TryParse(http.Request.Query["season"].ToString(), out var sn))
+                    else if (seasonNumber is null && int.TryParse(http.Request.Query["season"].ToString(), out var sn))
                     {
                         seasonNumber = sn;
                     }
