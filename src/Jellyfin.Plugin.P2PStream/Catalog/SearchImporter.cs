@@ -10,8 +10,8 @@ namespace Jellyfin.Plugin.P2PStream.Catalog;
 /// </summary>
 public sealed class SearchImporter
 {
-    private const int MaxMovies = 5;
-    private const int MaxShows = 3;
+    private const int MaxMovies = 10;
+    private const int MaxShows = 5;
     private const int MinVotes = 10; // skips obscure or empty TMDB entries that would clutter the library
     private static readonly TimeSpan TermMemory = TimeSpan.FromMinutes(15);
 
@@ -134,7 +134,9 @@ public sealed class SearchImporter
         try
         {
             var results = await _tmdb.SearchAsync(term, CancellationToken.None).ConfigureAwait(false);
-            var good = results.Where(r => r.VoteCount >= MinVotes).ToList();
+            var good = results.Where(r => r.VoteCount >= MinVotes)
+                .OrderByDescending(r => r.VoteCount)
+                .ToList();
             var movies = good.Where(r => r.IsMovie).Take(MaxMovies).ToList();
             var shows = good.Where(r => !r.IsMovie).Take(MaxShows).ToList();
             var first = await FirstPassAsync(movies, shows, CancellationToken.None).ConfigureAwait(false);

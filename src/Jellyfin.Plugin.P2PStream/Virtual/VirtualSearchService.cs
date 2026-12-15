@@ -28,8 +28,8 @@ namespace Jellyfin.Plugin.P2PStream.Virtual;
 public sealed partial class VirtualSearchService
 {
     private const int MinVotes = 10;
-    private const int MaxMovies = 5;
-    private const int MaxShows = 3;
+    private const int MaxMovies = 10;
+    private const int MaxShows = 5;
     private static readonly TimeSpan SearchCacheAge = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan PageBudget = TimeSpan.FromSeconds(7);
     private static readonly TimeSpan ExistingCacheAge = TimeSpan.FromSeconds(60);
@@ -108,7 +108,12 @@ public sealed partial class VirtualSearchService
         }
 
         var raw = await _tmdb.SearchRichAsync(term.Trim(), ct).ConfigureAwait(false);
-        var good = raw.Where(r => r.VoteCount >= MinVotes).ToList();
+        // TMDB's own order can push a franchise's later films (e.g. Deathly Hallows) below minor spin-offs; the most
+        // voted titles are the ones people searching for the franchise mean.
+        var good = raw.Where(r => r.VoteCount >= MinVotes)
+            .OrderByDescending(r => r.VoteCount)
+            .ThenByDescending(r => r.VoteAverage ?? 0)
+            .ToList();
         var existing = await ExistingIdsAsync(ct).ConfigureAwait(false);
         var movies = good.Where(r => r.IsMovie && !existing.Movies.Contains(r.Id)).Take(MaxMovies).ToList();
         var shows = good.Where(r => !r.IsMovie && !existing.Shows.Contains(r.Id)).Take(MaxShows).ToList();
