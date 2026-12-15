@@ -243,6 +243,13 @@ public sealed partial class CatalogBuilder
 
                 try
                 {
+                    // Remove the Jellyfin item explicitly before deleting the folder: when the last title leaves a
+                    // library folder, Jellyfin's scan skips the now-empty folder and would leave a ghost item behind.
+                    if (FindTitleItem(dir) is { } item)
+                    {
+                        _libraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation = false });
+                    }
+
                     Directory.Delete(dir, true);
                     SearchImports.TryRemove(dir, out _);
                     removed++;
@@ -331,10 +338,15 @@ public sealed partial class CatalogBuilder
     /// Last time anyone watched/finished the title (for a show: the show or any of its episodes). Returns
     /// <see cref="DateTime.MaxValue"/> when someone favorited it, so favorites are never auto-removed.
     /// </summary>
-    private DateTime? LastWatchedUtc(string dir, List<Jellyfin.Database.Implementations.Entities.User> users)
+    private BaseItem? FindTitleItem(string dir)
     {
         var strm = Directory.EnumerateFiles(dir, "*.strm", SearchOption.TopDirectoryOnly).FirstOrDefault();
-        var item = strm is not null ? _libraryManager.FindByPath(strm, false) : _libraryManager.FindByPath(dir, true);
+        return strm is not null ? _libraryManager.FindByPath(strm, false) : _libraryManager.FindByPath(dir, true);
+    }
+
+    private DateTime? LastWatchedUtc(string dir, List<Jellyfin.Database.Implementations.Entities.User> users)
+    {
+        var item = FindTitleItem(dir);
         if (item is null)
         {
             return null; // not in the library, so nobody can have watched it
