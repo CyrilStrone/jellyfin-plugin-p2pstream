@@ -11,6 +11,7 @@ using Jellyfin.Plugin.P2PStream.Providers;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
@@ -42,6 +43,7 @@ public sealed partial class VirtualSearchService
     private readonly CatalogBuilder _catalog;
     private readonly LibrarySetup _libraries;
     private readonly ILibraryManager _libraryManager;
+    private readonly IProviderManager _providers;
     private readonly IUserManager _users;
     private readonly IUserDataManager _userData;
     private readonly IApplicationPaths _paths;
@@ -65,6 +67,7 @@ public sealed partial class VirtualSearchService
         CatalogBuilder catalog,
         LibrarySetup libraries,
         ILibraryManager libraryManager,
+        IProviderManager providers,
         IUserManager users,
         IUserDataManager userData,
         IApplicationPaths paths,
@@ -77,6 +80,7 @@ public sealed partial class VirtualSearchService
         _catalog = catalog;
         _libraries = libraries;
         _libraryManager = libraryManager;
+        _providers = providers;
         _users = users;
         _userData = userData;
         _paths = paths;
@@ -947,6 +951,7 @@ public sealed partial class VirtualSearchService
 
         RecordImport(requestedId, real.Id, dir);
         RecordImport(r.ToGuid(), real.Id, dir);
+        await SeedImagesAsync(dir, real.Id, r, isMovie: true, ct).ConfigureAwait(false);
         _logger.LogInformation("Virtual Play: added movie {Title} to the library ({Id})", info.Title, real.Id);
         return (real.Id, dir);
     }
@@ -971,6 +976,7 @@ public sealed partial class VirtualSearchService
 
         RecordImport(requestedId, real.Id, dir);
         RecordImport(r.ToGuid(), real.Id, dir);
+        await SeedImagesAsync(dir, real.Id, r, isMovie: false, ct).ConfigureAwait(false);
         _logger.LogInformation("Virtual Play: added {Title} S{Season:00}E{Episode:00} to the library ({Id})", show.Name, r.Season, r.Episode, real.Id);
         _fills.TryAdd(dir, Task.Run(() => FillShowAsync(item, root, dir)));
         return (real.Id, dir);
@@ -996,6 +1002,61 @@ public sealed partial class VirtualSearchService
         {
             _fills.TryRemove(dir, out _);
         }
+    }
+
+    /// <summary>
+    /// Copies the poster/backdrop shown on the virtual search card onto the freshly imported real item, so TV apps
+    /// don't show the new title without artwork until the background metadata refresh downloads it.
+    /// </summary>
+    private async Task SeedImagesAsync(string dir, Guid realId, VirtualRef r, bool isMovie, CancellationToken ct)
+    {
+        try
+        {
+            BaseItem? title = isMovie
+                ? _libraryManager.GetItemById(realId)
+                : (_libraryManager.FindByPath(dir, true) is { } found ? _libraryManager.GetItemById(found.Id) ?? found : null);
+            var artworkRef = isMovie ? r : new VirtualRef(VirtualKind.Series, r.TmdbId);
+            if (title is not null)
+            {
+                var changed = await SaveArtworkAsync(title, artworkRef, ImageType.Primary, "primary", ct).ConfigureAwait(false);
+                changed |= await SaveArtworkAsync(title, artworkRef, ImageType.Backdrop, "backdrop", ct).ConfigureAwait(false);
+                if (changed)
+                {
+                    await title.UpdateToRepositoryAsync(ItemUpdateType.ImageUpdate, ct).ConfigureAwait(false);
+                }
+            }
+
+            if (!isMovie && r.Kind == VirtualKind.Episode)
+            {
+                var episode = _libraryManager.GetItemById(realId);
+                if (episode is not null && await SaveArtworkAsync(episode, r, ImageType.Primary, "primary", ct).ConfigureAwait(false))
+                {
+                    await episode.UpdateToRepositoryAsync(ItemUpdateType.ImageUpdate, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug("Could not copy artwork to the imported item {RealId}: {Message}", realId, ex.Message);
+        }
+    }
+
+    private async Task<bool> SaveArtworkAsync(BaseItem item, VirtualRef r, ImageType type, string imageKind, CancellationToken ct)
+    {
+        if (item.GetImageInfo(type, 0) is not null)
+        {
+            return false;
+        }
+
+        var image = await GetImageAsync(r, imageKind, 0, ct).ConfigureAwait(false);
+        if (image is null)
+        {
+            return false;
+        }
+
+        using var stream = new MemoryStream(image.Value.Bytes);
+        await _providers.SaveImage(item, stream, image.Value.ContentType, type, 0, ct).ConfigureAwait(false);
+        return true;
     }
 
     private async Task<BaseItem?> WaitForItemByPathAsync(string path, bool isFolder, CancellationToken ct)
