@@ -30,6 +30,9 @@ public sealed class MediaRequest
     /// <summary>Gets or sets other names it's released under (romaji etc.), used by anime sources.</summary>
     public IReadOnlyList<string> AltTitles { get; set; } = [];
 
+    /// <summary>Gets or sets every known name of the title (localized and original), used to reject releases of other titles.</summary>
+    public IReadOnlyList<string> OtherTitles { get; set; } = [];
+
     public int Season { get; init; }
 
     public int Episode { get; init; }

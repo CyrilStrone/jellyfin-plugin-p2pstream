@@ -532,8 +532,7 @@ public sealed partial class VirtualSearchService
             _catalog.MarkSearchImport(known.Dir);
             _imports[requestedId] = known with { At = DateTime.UtcNow };
             SaveImports();
-            TransferFavorite(requestedId, known.RealId, userId);
-            TransferFavorite(r.ToGuid(), known.RealId, userId);
+            await TransferFavoriteForAsync(r, requestedId, (known.RealId, known.Dir), userId).ConfigureAwait(false);
             return (known.RealId, known.Dir);
         }
 
@@ -568,8 +567,7 @@ public sealed partial class VirtualSearchService
 
         if (imported is { } result)
         {
-            TransferFavorite(requestedId, result.RealId, userId);
-            TransferFavorite(r.ToGuid(), result.RealId, userId);
+            await TransferFavoriteForAsync(r, requestedId, result, userId).ConfigureAwait(false);
         }
 
         return imported;
@@ -652,33 +650,196 @@ public sealed partial class VirtualSearchService
         }
     }
 
-    /// <summary>A virtual title favorited before Play becomes a favorite of the real library item imported on Play.</summary>
-    private void TransferFavorite(Guid virtualId, Guid realId, Guid? userId)
+    /// <summary>Whether the title already exists in the library (came in through Play or a favorite).</summary>
+    public bool IsImported(VirtualRef r)
     {
-        if (userId is null || !IsFavorite(userId, virtualId))
+        var dir = CatalogBuilder.FindExistingAnywhere(r.Kind == VirtualKind.Movie, r.TmdbId);
+        if (dir is null)
+        {
+            return false;
+        }
+
+        if (r.Kind == VirtualKind.Movie)
+        {
+            var file = Directory.EnumerateFiles(dir, "*.strm", SearchOption.TopDirectoryOnly).FirstOrDefault();
+            return file is not null && _libraryManager.FindByPath(file, false) is not null;
+        }
+
+        return _libraryManager.FindByPath(dir, true) is not null;
+    }
+
+    /// <summary>A virtual title favorited before Play becomes a favorite of the real library item imported on Play.</summary>
+    private async Task TransferFavoriteForAsync(VirtualRef r, Guid requestedId, (Guid RealId, string Dir) imported, Guid? userId)
+    {
+        if (userId is null || (!IsFavorite(userId, requestedId) && !IsFavorite(userId, r.ToGuid())))
         {
             return;
         }
 
         try
         {
-            var user = _users.GetUserById(userId.Value);
-            var item = _libraryManager.GetItemById(realId);
-            if (user is null || item is null)
+            var item = ResolveTitleItem(r, imported.Dir, imported.RealId);
+            if (item is not null)
             {
-                return;
-            }
-
-            var data = _userData.GetUserData(user, item);
-            if (data is not null && !data.IsFavorite)
-            {
-                data.IsFavorite = true;
-                _userData.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserData, CancellationToken.None);
+                await PrepareProviderIdsAsync(item, r, CancellationToken.None).ConfigureAwait(false);
+                SetRealFavorite(item, userId.Value, true);
             }
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Could not transfer favorite for {RealId}: {Message}", realId, ex.Message);
+            _logger.LogDebug("Could not transfer favorite for {RealId}: {Message}", imported.RealId, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Current favorite state of an imported catalog item, read through the batch path that falls back to the database.
+    /// Used to correct item pages when Jellyfin's cached item lost its user data after a metadata refresh.
+    /// </summary>
+    public bool? GetRealFavorite(Guid userId, Guid itemId)
+    {
+        try
+        {
+            var item = _libraryManager.GetItemById(itemId);
+            var root = Plugin.Instance?.CatalogPath;
+            if (item?.Path is null || string.IsNullOrEmpty(root)
+                || !Path.GetFullPath(item.Path).StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var user = _users.GetUserById(userId);
+            if (user is null)
+            {
+                return null;
+            }
+
+            var data = _userData.GetUserDataBatch([item], user);
+            return data.TryGetValue(itemId, out var found) ? found.IsFavorite : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Keeps a real library item's favorite in step when a virtual favorite is removed.</summary>
+    public async Task SyncUnfavoriteAsync(VirtualRef r, Guid virtualId, Guid userId)
+    {
+        try
+        {
+            var dir = _imports.TryGetValue(virtualId, out var info)
+                ? info.Dir
+                : CatalogBuilder.FindExistingAnywhere(r.Kind == VirtualKind.Movie, r.TmdbId);
+            if (dir is null)
+            {
+                return;
+            }
+
+            BaseItem? item;
+            if (r.Kind == VirtualKind.Movie)
+            {
+                var file = Directory.EnumerateFiles(dir, "*.strm", SearchOption.TopDirectoryOnly).FirstOrDefault();
+                var found = file is null ? null : _libraryManager.FindByPath(file, false);
+                item = found is null ? null : _libraryManager.GetItemById(found.Id) ?? found;
+            }
+            else if (r.Kind == VirtualKind.Series)
+            {
+                item = ResolveTitleItem(r, dir, Guid.Empty);
+            }
+            else
+            {
+                item = _imports.TryGetValue(virtualId, out var mapped) ? _libraryManager.GetItemById(mapped.RealId) : null;
+            }
+
+            if (item is not null)
+            {
+                await PrepareProviderIdsAsync(item, r, CancellationToken.None).ConfigureAwait(false);
+                SetRealFavorite(item, userId, false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Could not remove favorite for {VirtualId}: {Message}", virtualId, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The library's own item instance: Jellyfin keeps user data on that instance, so saving it through a separate
+    /// found-by-path object would leave the library page (which reads the canonical instance) with the old favorite state.
+    /// </summary>
+    private BaseItem? ResolveTitleItem(VirtualRef r, string dir, Guid realId)
+    {
+        if (r.Kind == VirtualKind.Series)
+        {
+            var found = _libraryManager.FindByPath(dir, true);
+            return found is null ? _libraryManager.GetItemById(realId) : _libraryManager.GetItemById(found.Id) ?? found;
+        }
+
+        return _libraryManager.GetItemById(realId);
+    }
+
+    /// <summary>
+    /// Jellyfin keys a show's user data (favorites, watched state) by its TVDB id and a movie's by its TMDB id. A freshly
+    /// imported item has those provider ids only after its first metadata refresh, so set them before saving user data:
+    /// otherwise the favorite lands under a temporary key and the library page doesn't see it.
+    /// </summary>
+    private async Task PrepareProviderIdsAsync(BaseItem item, VirtualRef r, CancellationToken ct)
+    {
+        try
+        {
+            var items = new List<BaseItem> { item };
+            if (item is MediaBrowser.Controller.Entities.TV.Episode or MediaBrowser.Controller.Entities.TV.Season
+                && item.GetParent() is { } parent)
+            {
+                items.Add(parent);
+            }
+
+            void Set(string key, string? value)
+            {
+                if (string.IsNullOrWhiteSpace(value))
+                {
+                    return;
+                }
+
+                foreach (var target in items)
+                {
+                    target.ProviderIds[key] = value.Trim();
+                }
+            }
+
+            if (r.Kind == VirtualKind.Movie)
+            {
+                var movie = await _tmdb.GetMovieAsync(r.TmdbId, TmdbClient.SearchLanguage, ct).ConfigureAwait(false);
+                Set("Tmdb", r.TmdbId.ToString(CultureInfo.InvariantCulture));
+                Set("Imdb", movie.ImdbId);
+            }
+            else
+            {
+                var show = await _tmdb.GetShowAsync(r.TmdbId, TmdbClient.SearchLanguage, ct).ConfigureAwait(false);
+                Set("Tmdb", r.TmdbId.ToString(CultureInfo.InvariantCulture));
+                Set("Tvdb", show.TvdbId);
+                Set("Imdb", show.ImdbId);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Could not set provider ids for favorite: {Message}", ex.Message);
+        }
+    }
+
+    private void SetRealFavorite(BaseItem item, Guid userId, bool favorite)
+    {
+        var user = _users.GetUserById(userId);
+        if (user is null)
+        {
+            return;
+        }
+
+        var data = _userData.GetUserData(user, item);
+        if (data is not null && data.IsFavorite != favorite)
+        {
+            data.IsFavorite = favorite;
+            _userData.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserData, CancellationToken.None);
         }
     }
 
@@ -711,7 +872,10 @@ public sealed partial class VirtualSearchService
         var root = CatalogBuilder.FolderFor(SearchImporter.ShowLibrary);
         var (dir, file) = _catalog.WriteEpisode(item, root, r.Season, r.Episode);
         _catalog.MarkSearchImport(dir);
-        await _libraries.ScanIfInLibraryAsync(root, [dir], 0, ct, fast: true).ConfigureAwait(false);
+
+        // Don't start metadata refresh yet: the rest of the show is added a moment later, and a refresh running while
+        // those files are being scanned would race with the scan (and make Jellyfin delete/duplicate seasons).
+        await _libraries.ScanIfInLibraryAsync(root, [dir], 0, ct, fast: true, queueMetadata: false).ConfigureAwait(false);
         var real = await WaitForItemByPathAsync(file, false, ct).ConfigureAwait(false);
         if (real is null)
         {
@@ -733,8 +897,9 @@ public sealed partial class VirtualSearchService
             var (_, written) = await _catalog.WriteShowAsync(show, root, CancellationToken.None).ConfigureAwait(false);
             if (written > 0)
             {
-                await _libraries.ScanIfInLibraryAsync(root, [dir], 0, CancellationToken.None, fast: true).ConfigureAwait(false);
-                _logger.LogInformation("Virtual Play: wrote the remaining episodes of {Title}", show.Title);
+                await _libraries.ScanIfInLibraryAsync(root, [dir], 0, CancellationToken.None, fast: true, queueMetadata: false).ConfigureAwait(false);
+                _libraries.QueueMetadataFor([dir]);
+                _logger.LogInformation("Virtual Play: wrote the remaining {Count} episodes of {Title}", written, show.Title);
             }
         }
         catch (Exception ex)

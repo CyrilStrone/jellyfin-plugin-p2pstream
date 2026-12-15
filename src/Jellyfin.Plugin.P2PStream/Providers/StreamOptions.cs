@@ -341,6 +341,7 @@ public sealed class StreamOptions
                 req.ImdbId ??= m.ImdbId;
                 req.IsAnime = m.IsAnime;
                 req.AltTitles = m.AltTitles;
+                req.OtherTitles = m.MatchTitles;
             }
             else
             {
@@ -350,6 +351,7 @@ public sealed class StreamOptions
                 req.ImdbId ??= s.ImdbId;
                 req.IsAnime = s.IsAnime;
                 req.AltTitles = s.AltTitles;
+                req.OtherTitles = s.MatchTitles;
             }
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)

@@ -14,15 +14,24 @@ public sealed record MovieInfo(int Id, string Title, int? Year, string? ImdbId)
 
     /// <summary>Gets other names it's released under (romaji, alternative English titles). Only filled for anime.</summary>
     public IReadOnlyList<string> AltTitles { get; init; } = [];
+
+    /// <summary>Gets every known name (localized, original, alternative), used to match release names.</summary>
+    public IReadOnlyList<string> MatchTitles { get; init; } = [];
 }
 
 public sealed record ShowInfo(int Id, string Name, int? Year, string? ImdbId, List<int> Seasons)
 {
+    /// <summary>Gets the TVDB id (the key Jellyfin stores a show's user data, such as favorites, under).</summary>
+    public string? TvdbId { get; init; }
+
     /// <inheritdoc cref="MovieInfo.IsAnime"/>
     public bool IsAnime { get; init; }
 
     /// <inheritdoc cref="MovieInfo.AltTitles"/>
     public IReadOnlyList<string> AltTitles { get; init; } = [];
+
+    /// <inheritdoc cref="MovieInfo.MatchTitles"/>
+    public IReadOnlyList<string> MatchTitles { get; init; } = [];
 }
 
 public sealed record EpisodeInfo(int Number, string Name, DateTime? AirDate);
@@ -87,11 +96,14 @@ public sealed class TmdbClient
     {
         var j = await GetAsync($"movie/{id}", language, "append_to_response=alternative_titles", ct).ConfigureAwait(false);
         var title = (string?)j["title"] ?? string.Empty;
+        var original = (string?)j["original_title"];
+        var alternatives = j["alternative_titles"]?["titles"] as JsonArray;
         var anime = IsAnimeNode(j);
         return new MovieInfo(id, title, Year((string?)j["release_date"]), NullIfEmpty((string?)j["imdb_id"]))
         {
             IsAnime = anime,
-            AltTitles = anime ? PickAltTitles(title, (string?)j["original_title"], j["alternative_titles"]?["titles"] as JsonArray) : []
+            AltTitles = anime ? PickAltTitles(title, original, alternatives) : [],
+            MatchTitles = PickMatchTitles(title, original, alternatives)
         };
     }
 
@@ -103,11 +115,15 @@ public sealed class TmdbClient
             .Where(n => n > 0)
             .ToList();
         var name = (string?)j["name"] ?? string.Empty;
+        var original = (string?)j["original_name"];
+        var alternatives = j["alternative_titles"]?["results"] as JsonArray;
         var anime = IsAnimeNode(j);
         return new ShowInfo(id, name, Year((string?)j["first_air_date"]), NullIfEmpty((string?)j["external_ids"]?["imdb_id"]), seasons)
         {
+            TvdbId = j["external_ids"]?["tvdb_id"]?.ToString(),
             IsAnime = anime,
-            AltTitles = anime ? PickAltTitles(name, (string?)j["original_name"], j["alternative_titles"]?["results"] as JsonArray) : []
+            AltTitles = anime ? PickAltTitles(name, original, alternatives) : [],
+            MatchTitles = PickMatchTitles(name, original, alternatives)
         };
     }
 
@@ -149,6 +165,31 @@ public sealed class TmdbClient
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(3)
             .ToList();
+    }
+
+    /// <summary>Every known name of a title in Latin or Cyrillic script, for matching release names.</summary>
+    public static IReadOnlyList<string> PickMatchTitles(string main, string? original, JsonArray? alternatives)
+    {
+        static bool Usable(string s) => s.Any(char.IsLetter) && s.All(c => !char.IsLetter(c) || c < 0x530);
+        var list = new List<string>();
+        void Add(string? value)
+        {
+            var title = value?.Trim();
+            if (string.IsNullOrEmpty(title) || !Usable(title) || string.Equals(title, main, StringComparison.OrdinalIgnoreCase) || list.Contains(title, StringComparer.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            list.Add(title);
+        }
+
+        Add(original);
+        foreach (var a in alternatives ?? [])
+        {
+            Add((string?)a?["title"]);
+        }
+
+        return list.Take(15).ToList();
     }
 
     public async Task<List<EpisodeInfo>> GetSeasonAsync(int id, int season, string language, CancellationToken ct)

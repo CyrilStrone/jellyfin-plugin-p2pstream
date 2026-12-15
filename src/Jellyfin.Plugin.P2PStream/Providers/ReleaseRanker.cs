@@ -24,7 +24,7 @@ public static partial class ReleaseRanker
     ];
 
     /// <summary>Bump when the ranking rules change, so picks Auto made under the old rules are made again.</summary>
-    private const int RulesVersion = 5; // 2: foreign-language releases rank lower (0.9.4); 3: untagged releases count as SD; 4-5: stale counts discounted
+    private const int RulesVersion = 6; // 2: foreign-language releases rank lower (0.9.4); 3: untagged releases count as SD; 4-5: stale counts discounted; 6: releases of other titles are filtered out
 
     /// <summary>
     /// Identifies the rules and settings that decide Auto's pick, including every filter (a release a filter now excludes
@@ -106,6 +106,18 @@ public static partial class ReleaseRanker
             list.Add(r);
         }
 
+        // A search for one title also returns similarly named ones (e.g. "Supernatural Academy" for "Supernatural").
+        // When any release matches a known name of the title, keep only those; if none match (a different naming
+        // convention), keep the list as before rather than losing every release.
+        if (request is not null)
+        {
+            var titled = list.Where(r => MatchesTitle(r.DisplayTitle, request)).ToList();
+            if (titled.Count > 0)
+            {
+                list = titled;
+            }
+        }
+
         return list
             .OrderBy(r => r.IsSeasonPack)
             .ThenBy(r => english && IsForeignLanguage(r.DisplayTitle) ? 1 : 0)
@@ -147,6 +159,156 @@ public static partial class ReleaseRanker
         (0, true) => 3,
         _ => 1
     };
+
+    /// <summary>Whether a release's name starts with one of the requested title's known names.</summary>
+    public static bool MatchesTitle(string releaseName, MediaRequest request)
+    {
+        var titles = new List<string>();
+        if (!string.IsNullOrWhiteSpace(request.Title))
+        {
+            titles.Add(request.Title);
+        }
+
+        titles.AddRange(request.OtherTitles.Where(t => !string.IsNullOrWhiteSpace(t)));
+        if (titles.Count == 0)
+        {
+            return true;
+        }
+
+        var prefixes = ReleaseTitlePrefixes(releaseName);
+        if (prefixes.Count == 0)
+        {
+            return true; // the name holds no recognisable title part to judge by
+        }
+
+        foreach (var title in titles)
+        {
+            var tokens = NormalizeTitleTokens(title);
+            if (tokens.Count == 0)
+            {
+                continue;
+            }
+
+            if (prefixes.Any(prefix => TitleTokensEqual(tokens, prefix)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<List<string>> ReleaseTitlePrefixes(string releaseName)
+    {
+        var result = new List<List<string>>();
+        foreach (var rawSegment in releaseName.Split('/', '|'))
+        {
+            var segment = rawSegment;
+            var cut = segment.IndexOfAny(['[', '(', '{']);
+            if (cut >= 0)
+            {
+                segment = segment[..cut];
+            }
+
+            var tokens = new List<string>();
+            foreach (var token in TitleTokens(segment))
+            {
+                if (IsReleaseMarker(token))
+                {
+                    break;
+                }
+
+                tokens.Add(token);
+            }
+
+            TrimLeadingArticle(tokens);
+            if (tokens.Count > 0 && !result.Any(existing => existing.SequenceEqual(tokens)))
+            {
+                result.Add(tokens);
+            }
+        }
+
+        return result;
+    }
+
+    private static List<string> NormalizeTitleTokens(string title)
+    {
+        var tokens = TitleTokens(title);
+        TrimLeadingArticle(tokens);
+        return tokens;
+    }
+
+    private static List<string> TitleTokens(string text)
+    {
+        var tokens = new List<string>();
+        foreach (Match m in TitleWord().Matches(text))
+        {
+            var token = m.Value.ToLowerInvariant().Replace('ё', 'е');
+            if (token.Length > 0)
+            {
+                tokens.Add(token);
+            }
+        }
+
+        return tokens;
+    }
+
+    private static void TrimLeadingArticle(List<string> tokens)
+    {
+        if (tokens.Count > 0 && tokens[0] is "the" or "a" or "an")
+        {
+            tokens.RemoveAt(0);
+        }
+    }
+
+    private static bool TitleTokensEqual(List<string> title, List<string> prefix)
+    {
+        var length = prefix.Count;
+        while (length > title.Count && IsYearToken(prefix[length - 1]))
+        {
+            length--;
+        }
+
+        if (length != title.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < title.Count; i++)
+        {
+            if (!string.Equals(title[i], prefix[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsYearToken(string token) =>
+        token.Length == 4 && token.All(char.IsAsciiDigit) && token[0] is '1' or '2';
+
+    private static bool IsReleaseMarker(string token) =>
+        SeasonEpisode().IsMatch(token)
+        || ResolutionToken().IsMatch(token)
+        || ReleaseMarkers.Contains(token);
+
+    private static readonly HashSet<string> ReleaseMarkers = new(StringComparer.Ordinal)
+    {
+        "season", "сезон", "web", "webdl", "webrip", "hdrip", "bdrip", "brrip", "bluray", "blu", "ray",
+        "bdremux", "remux", "dvdrip", "dvdscr", "dvd", "hdtv", "hdcam", "camrip", "cam", "ts", "tc",
+        "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "ac3", "dts", "dual", "dub", "mvo", "avo",
+        "hd", "4k", "uhd", "hdr", "rip", "sdr", "proper", "repack", "extended", "unrated"
+    };
+
+    [GeneratedRegex(@"[\p{L}\p{N}]+", RegexOptions.Compiled)]
+    private static partial Regex TitleWord();
+
+    [GeneratedRegex(@"^(s\d+(e\d+)?|season\d*|сезон\d*|\d+x\d+)$", RegexOptions.Compiled)]
+    private static partial Regex SeasonEpisode();
+
+    [GeneratedRegex(@"^((2160|1440|1080|720|576|480|360|240)[pi]?)$", RegexOptions.Compiled)]
+    private static partial Regex ResolutionToken();
 
     /// <summary>Returns the release type id (see <see cref="ReleaseTypes"/>), or null if it can't be told.</summary>
     /// <summary>

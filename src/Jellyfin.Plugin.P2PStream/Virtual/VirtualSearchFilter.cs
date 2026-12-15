@@ -91,6 +91,27 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             var favorite = HttpMethods.IsPost(method);
             _service.SetFavorite(favoriteUserId.Value, favoriteGuid, favorite);
             _logger.LogInformation("Virtual favorite set to {Favorite} for {ItemId} by {UserId}", favorite, favoriteGuid, favoriteUserId);
+            if (favorite && favoriteRef.Kind is VirtualKind.Movie or VirtualKind.Series or VirtualKind.Episode)
+            {
+                // Favoriting a search card adds the title to the library too (like Play, without starting playback).
+                try
+                {
+                    var favorited = await _service.EnsurePlayImportAsync(favoriteRef, favoriteGuid, CancellationToken.None, favoriteUserId).ConfigureAwait(false);
+                    if (favorited is { } real)
+                    {
+                        _logger.LogInformation("Virtual favorite imported {ItemId} as {RealId}", favoriteGuid, real.RealId);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("Could not add favorited virtual item {ItemId} to the library: {Message}", favoriteGuid, ex.Message);
+                }
+            }
+            else if (!favorite && favoriteRef.Kind is VirtualKind.Movie or VirtualKind.Series or VirtualKind.Episode)
+            {
+                await _service.SyncUnfavoriteAsync(favoriteRef, favoriteGuid, favoriteUserId.Value).ConfigureAwait(false);
+            }
+
             var favoriteDto = await _service.GetItemAsync(favoriteRef, http.RequestAborted, favoriteUserId).ConfigureAwait(false);
             var favoriteData = favoriteDto?.UserData ?? new UserItemDataDto
             {
@@ -291,6 +312,24 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
                 context.Result = new NotFoundResult();
                 return;
             }
+
+            // Item pages of titles imported into the plugin's catalog: if a metadata refresh cleared Jellyfin's
+            // cached user data, the page would show the favorite heart off even though the database has it on.
+            if (hasGuid && tail.Count == 0 && HttpMethods.IsGet(method))
+            {
+                var executed = await next().ConfigureAwait(false);
+                if (executed.Result is ObjectResult { Value: BaseItemDto realDto } realResult && realDto.UserData is not null
+                    && realResult.StatusCode is null or 200)
+                {
+                    var realViewer = await UserIdAsync(http).ConfigureAwait(false);
+                    if (realViewer is not null && _service.GetRealFavorite(realViewer.Value, realDto.Id) is bool isFavorite)
+                    {
+                        realDto.UserData.IsFavorite = isFavorite;
+                    }
+                }
+
+                return;
+            }
         }
 
         await next().ConfigureAwait(false);
@@ -308,7 +347,12 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             return;
         }
 
-        var picked = found.Where(r => (r.IsMovie && wantsMovie) || (!r.IsMovie && wantsShow)).ToList();
+        // A title that is already in the library (imported by Play or favorite) is shown as its real library item;
+        // don't add a second, virtual card for it.
+        var picked = found
+            .Where(r => (r.IsMovie && wantsMovie) || (!r.IsMovie && wantsShow))
+            .Where(r => !_service.IsImported(new VirtualRef(r.IsMovie ? VirtualKind.Movie : VirtualKind.Series, r.Id)))
+            .ToList();
         if (picked.Count == 0)
         {
             return;

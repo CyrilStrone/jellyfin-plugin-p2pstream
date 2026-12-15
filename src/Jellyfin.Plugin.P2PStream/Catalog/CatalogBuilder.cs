@@ -116,10 +116,16 @@ public sealed partial class CatalogBuilder
         var info = await _tmdb.GetShowAsync(s.Id, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
         var fileBase = Sanitize(s.Title);
         var today = DateTime.UtcNow.Date;
+
+        // Fetch every season first (in parallel), then write all .strm files quickly: Jellyfin's library scan must not
+        // see a show folder that is still being half-written over many seconds.
+        var seasons = await Task.WhenAll(info.Seasons.Select(async season => (
+            Season: season,
+            Episodes: await _tmdb.GetSeasonAsync(s.Id, season, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false))))
+            .ConfigureAwait(false);
         var changed = 0;
-        foreach (var season in info.Seasons)
+        foreach (var (season, episodes) in seasons)
         {
-            var episodes = await _tmdb.GetSeasonAsync(s.Id, season, TmdbClient.CatalogLanguage, ct).ConfigureAwait(false);
             foreach (var ep in episodes.Where(e => e.AirDate is not null && e.AirDate.Value.Date <= today))
             {
                 var seasonDir = Path.Combine(dir, $"Season {season:00}");
@@ -361,9 +367,12 @@ public sealed partial class CatalogBuilder
         DateTime? last = null;
         foreach (var user in users)
         {
+            // Batch lookup also reads rows from the database when a library item's cached user data was cleared by a
+            // metadata refresh; GetUserData alone would report an old favorite as missing and let clean-up delete it.
+            var userData = _userData.GetUserDataBatch(items, user);
             foreach (var i in items)
             {
-                if (_userData.GetUserData(user, i) is not { } data)
+                if (!userData.TryGetValue(i.Id, out var data) || data is null)
                 {
                     continue;
                 }

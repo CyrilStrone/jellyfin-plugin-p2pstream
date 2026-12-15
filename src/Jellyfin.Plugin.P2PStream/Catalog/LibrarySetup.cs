@@ -24,6 +24,7 @@ public sealed class LibrarySetup
     private readonly IServiceProvider _services;
     private readonly ILogger<LibrarySetup> _logger;
     private readonly object _cleanupLock = new();
+    private readonly SemaphoreSlim _scanLock = new(1, 1);
 
     public LibrarySetup(ILibraryManager libraryManager, IFileSystem fileSystem, IServiceProvider services, ILogger<LibrarySetup> logger)
     {
@@ -183,7 +184,7 @@ public sealed class LibrarySetup
     /// <paramref name="fast"/>: create the items from their names right away and fetch metadata and images in the
     /// background (used by search, where speed matters and names are all Jellyfin's search needs).
     /// </summary>
-    public async Task<bool> ScanAsync(string root, IReadOnlyCollection<string> changedDirs, CancellationToken ct, bool fast = false)
+    public async Task<bool> ScanAsync(string root, IReadOnlyCollection<string> changedDirs, CancellationToken ct, bool fast = false, bool queueMetadata = true)
     {
         if (FindLibraryFolder(root) is not Folder libraryFolder)
         {
@@ -212,13 +213,16 @@ public sealed class LibrarySetup
             }
         }
 
-        if (fast)
+        if (fast && queueMetadata)
         {
             QueueMetadata(changedDirs);
         }
 
         return true;
     }
+
+    /// <summary>Queues a normal metadata and image refresh (posters, overviews) for titles that were added quickly.</summary>
+    public void QueueMetadataFor(IReadOnlyCollection<string> titleDirs) => QueueMetadata(titleDirs);
 
     /// <summary>Queues a normal metadata and image refresh (posters, overviews) for titles that were added quickly.</summary>
     private void QueueMetadata(IReadOnlyCollection<string> titleDirs)
@@ -247,7 +251,7 @@ public sealed class LibrarySetup
     /// Gets a changed folder's titles into Jellyfin: a targeted scan if the folder is in a library, otherwise nothing
     /// (it's logged, and the titles appear once you add the library).
     /// </summary>
-    public async Task ScanIfInLibraryAsync(string root, IReadOnlyCollection<string> changedDirs, int removed, CancellationToken ct, bool fast = false)
+    public async Task ScanIfInLibraryAsync(string root, IReadOnlyCollection<string> changedDirs, int removed, CancellationToken ct, bool fast = false, bool queueMetadata = true)
     {
         if (changedDirs.Count == 0 && removed == 0)
         {
@@ -261,9 +265,10 @@ public sealed class LibrarySetup
             return;
         }
 
+        await _scanLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!await ScanAsync(root, changedDirs, ct, fast).ConfigureAwait(false))
+            if (!await ScanAsync(root, changedDirs, ct, fast, queueMetadata).ConfigureAwait(false))
             {
                 await FullScanAsync(ct).ConfigureAwait(false); // library added but never scanned
             }
@@ -272,6 +277,10 @@ public sealed class LibrarySetup
         {
             _logger.LogWarning("Targeted scan of {Folder} failed ({Message}), queueing a full library scan", root, ex.Message);
             _libraryManager.QueueLibraryScan();
+        }
+        finally
+        {
+            _scanLock.Release();
         }
     }
 
