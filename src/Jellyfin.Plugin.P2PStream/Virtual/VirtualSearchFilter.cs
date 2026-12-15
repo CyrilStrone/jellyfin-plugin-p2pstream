@@ -35,6 +35,15 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
         var method = http.Request.Method;
         var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
 
+        // After Play, TV apps keep the virtual item id from the page and ask Jellyfin's streaming endpoints for
+        // /Videos/{virtualId}/stream (and HLS variants). The title was imported as a real library item, so answer those
+        // from the real item instead of failing with "item not found".
+        if (TryRewriteVirtualVideoPath(context, segments))
+        {
+            await next().ConfigureAwait(false);
+            return;
+        }
+
         // Jellyfin's search bar (web and Swiftfin): add virtual TMDB cards to the normal answer, never to the library.
         if (HttpMethods.IsGet(method) && TryGetSearchTerm(http.Request, out var term, out var isHints))
         {
@@ -504,6 +513,55 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
         }
 
         return chosen;
+    }
+
+    // ------------------------------------------------------------------ stream path rewrite
+
+    private bool TryRewriteVirtualVideoPath(ActionExecutingContext context, string[] segments)
+    {
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (!string.Equals(segments[i], "Videos", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(segments[i], "Audio", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!Guid.TryParse(segments[i + 1], out var virtualId) || !VirtualRef.TryDecode(virtualId, out _)
+                || !_service.TryMapVirtualToReal(virtualId, out var realId))
+            {
+                continue;
+            }
+
+            var changed = false;
+            foreach (var key in context.ActionArguments.Keys.ToList())
+            {
+                var value = context.ActionArguments[key];
+                if (value is Guid guid && guid == virtualId)
+                {
+                    context.ActionArguments[key] = realId;
+                    changed = true;
+                }
+                else if (value is string text
+                    && (string.Equals(text, virtualId.ToString("N"), StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(text, virtualId.ToString(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    context.ActionArguments[key] = realId.ToString("N");
+                    changed = true;
+                }
+            }
+
+            context.RouteData.Values["itemId"] = realId;
+            context.HttpContext.Request.RouteValues["itemId"] = realId;
+            if (changed)
+            {
+                _logger.LogInformation("Virtual stream request {Path}: using real item {RealId}", context.HttpContext.Request.Path, realId);
+            }
+
+            return changed;
+        }
+
+        return false;
     }
 
     // ------------------------------------------------------------------ session progress rewrite
