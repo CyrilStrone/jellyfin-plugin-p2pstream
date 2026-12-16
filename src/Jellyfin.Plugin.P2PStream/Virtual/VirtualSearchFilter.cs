@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using Jellyfin.Plugin.P2PStream.Api;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Dto;
@@ -19,6 +21,7 @@ namespace Jellyfin.Plugin.P2PStream.Virtual;
 public sealed class VirtualSearchFilter : IAsyncActionFilter
 {
     private static readonly TimeSpan SearchBudget = TimeSpan.FromSeconds(7);
+    private static readonly Regex UncataloguedFolderName = new(@"^(?<name>.+?) \((?<year>\d{4})\) \[tmdbid-\d+\]$", RegexOptions.Compiled);
     private readonly VirtualSearchService _service;
     private readonly ILogger<VirtualSearchFilter> _logger;
 
@@ -34,6 +37,15 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
         var path = http.Request.Path.Value ?? string.Empty;
         var method = http.Request.Method;
         var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+        // Collections and playlists only accept real library item ids: when a virtual search card is added, import the
+        // title like Play/favorite does and pass the new real item id on to Jellyfin.
+        if (HttpMethods.IsPost(method) && segments.Length > 0
+            && (string.Equals(segments[0], "Collections", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[0], "Playlists", StringComparison.OrdinalIgnoreCase)))
+        {
+            await RewriteMembershipIdsAsync(context, http, http.RequestAborted).ConfigureAwait(false);
+        }
 
         // After Play, TV apps keep the virtual item id from the page and ask Jellyfin's streaming endpoints for
         // /Videos/{virtualId}/stream (and HLS variants). The title was imported as a real library item, so answer those
@@ -378,6 +390,11 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
             foreach (var item in realQuery.Items ?? [])
             {
                 realTitles.Add(TitleKey(item.Name, item.ProductionYear));
+                if (item.Name is { } name && UncataloguedFolderName.Match(name) is { Success: true } folder)
+                {
+                    int? year = int.TryParse(folder.Groups["year"].Value, out var parsedYear) ? parsedYear : item.ProductionYear;
+                    realTitles.Add(TitleKey(folder.Groups["name"].Value, year));
+                }
             }
         }
 
@@ -518,6 +535,253 @@ public sealed class VirtualSearchFilter : IAsyncActionFilter
         }
 
         return chosen;
+    }
+
+    // ------------------------------------------------------------------ collections / playlists
+
+    private async Task RewriteMembershipIdsAsync(ActionExecutingContext context, HttpContext http, CancellationToken ct)
+    {
+        var virtualIds = new HashSet<Guid>();
+        foreach (var value in context.ActionArguments.Values)
+        {
+            CollectVirtualIds(value, virtualIds);
+        }
+
+        if (virtualIds.Count == 0)
+        {
+            return;
+        }
+
+        var userId = await UserIdAsync(http).ConfigureAwait(false);
+        var map = new Dictionary<Guid, Guid>();
+        foreach (var virtualId in virtualIds)
+        {
+            if (!VirtualRef.TryDecode(virtualId, out var r)
+                || r.Kind is not (VirtualKind.Movie or VirtualKind.Series or VirtualKind.Episode))
+            {
+                continue;
+            }
+
+            try
+            {
+                var imported = await _service.EnsurePlayImportAsync(r, virtualId, CancellationToken.None, userId).ConfigureAwait(false);
+                if (imported is { } ok)
+                {
+                    var realId = _service.ResolveLibraryItemId(r, ok);
+                    map[virtualId] = realId;
+                    _logger.LogInformation("Virtual item {VirtualId} imported as {RealId} for a collection or playlist", virtualId, realId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Could not import virtual item {VirtualId} for a collection or playlist: {Message}", virtualId, ex.Message);
+            }
+        }
+
+        if (map.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var key in context.ActionArguments.Keys.ToList())
+        {
+            var original = context.ActionArguments[key];
+            var rewritten = RewriteMembershipValue(original, map);
+            if (!ReferenceEquals(rewritten, original))
+            {
+                context.ActionArguments[key] = rewritten;
+            }
+        }
+    }
+
+    private static void CollectVirtualIds(object? value, HashSet<Guid> ids)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        if (value is Guid guid)
+        {
+            if (VirtualRef.TryDecode(guid, out _))
+            {
+                ids.Add(guid);
+            }
+
+            return;
+        }
+
+        if (value is string text)
+        {
+            if (Guid.TryParse(text, out var parsed) && VirtualRef.TryDecode(parsed, out _))
+            {
+                ids.Add(parsed);
+            }
+
+            return;
+        }
+
+        if (value is IEnumerable items)
+        {
+            foreach (var item in items)
+            {
+                CollectVirtualIds(item, ids);
+            }
+
+            return;
+        }
+
+        var type = value.GetType();
+        if (type.Namespace?.StartsWith("System", StringComparison.Ordinal) == true)
+        {
+            return;
+        }
+
+        foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (prop.CanRead && prop.GetIndexParameters().Length == 0
+                && prop.Name is "Ids" or "ItemIds" or "ItemIdList")
+            {
+                CollectVirtualIds(prop.GetValue(value), ids);
+            }
+        }
+    }
+
+    private static object RewriteMembershipValue(object? value, IReadOnlyDictionary<Guid, Guid> map)
+    {
+        if (value is null)
+        {
+            return null!;
+        }
+
+        if (value is Guid guid)
+        {
+            return map.TryGetValue(guid, out var realGuid) ? realGuid : value;
+        }
+
+        if (value is string text)
+        {
+            if (Guid.TryParse(text, out var parsed) && map.TryGetValue(parsed, out var realText))
+            {
+                return text.Length == 32 ? realText.ToString("N") : realText.ToString();
+            }
+
+            return value;
+        }
+
+        if (value is string)
+        {
+            return value;
+        }
+
+        if (value is Guid[] guidArray)
+        {
+            var changed = false;
+            var result = new Guid[guidArray.Length];
+            for (var i = 0; i < guidArray.Length; i++)
+            {
+                if (map.TryGetValue(guidArray[i], out var mapped))
+                {
+                    result[i] = mapped;
+                    changed = true;
+                }
+                else
+                {
+                    result[i] = guidArray[i];
+                }
+            }
+
+            return changed ? result : value;
+        }
+
+        if (value is string[] stringArray)
+        {
+            var changed = false;
+            var result = new string[stringArray.Length];
+            for (var i = 0; i < stringArray.Length; i++)
+            {
+                var mapped = RewriteMembershipValue(stringArray[i], map);
+                result[i] = (string)mapped;
+                changed |= !ReferenceEquals(mapped, stringArray[i]);
+            }
+
+            return changed ? result : value;
+        }
+
+        if (value is IEnumerable enumerable)
+        {
+            var items = new List<Guid>();
+            var changed = false;
+            foreach (var item in enumerable)
+            {
+                if (item is Guid itemGuid)
+                {
+                    if (map.TryGetValue(itemGuid, out var mapped))
+                    {
+                        items.Add(mapped);
+                        changed = true;
+                    }
+                    else
+                    {
+                        items.Add(itemGuid);
+                    }
+                }
+                else
+                {
+                    return value;
+                }
+            }
+
+            return changed ? items : value;
+        }
+
+        var type = value.GetType();
+        if (type.Namespace?.StartsWith("System", StringComparison.Ordinal) == true)
+        {
+            return value;
+        }
+
+        var changedDto = false;
+        foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || !prop.CanWrite || prop.GetIndexParameters().Length != 0
+                || prop.Name is not ("Ids" or "ItemIds" or "ItemIdList"))
+            {
+                continue;
+            }
+
+            var original = prop.GetValue(value);
+            var rewritten = RewriteMembershipValue(original, map);
+            if (ReferenceEquals(rewritten, original))
+            {
+                continue;
+            }
+
+            object? assignable = rewritten;
+            if (!prop.PropertyType.IsInstanceOfType(assignable))
+            {
+                if (prop.PropertyType == typeof(Guid[]) && assignable is List<Guid> list)
+                {
+                    assignable = list.ToArray();
+                }
+                else if (prop.PropertyType == typeof(string[]) && assignable is List<string> strings)
+                {
+                    assignable = strings.ToArray();
+                }
+                else
+                {
+                    assignable = null;
+                }
+            }
+
+            if (assignable is not null)
+            {
+                prop.SetValue(value, assignable);
+                changedDto = true;
+            }
+        }
+
+        return changedDto ? value : value;
     }
 
     // ------------------------------------------------------------------ stream path rewrite

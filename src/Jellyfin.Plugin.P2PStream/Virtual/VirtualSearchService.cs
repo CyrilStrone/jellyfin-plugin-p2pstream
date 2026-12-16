@@ -647,6 +647,18 @@ public sealed partial class VirtualSearchService
         return imported;
     }
 
+    /// <summary>The real library item that represents an imported title for collections/playlists.</summary>
+    public Guid ResolveLibraryItemId(VirtualRef r, (Guid RealId, string Dir) imported)
+    {
+        if (r.Kind == VirtualKind.Series
+            && _libraryManager.FindByPath(imported.Dir, true) is { } found)
+        {
+            return found.Id;
+        }
+
+        return imported.RealId;
+    }
+
     /// <summary>Starts loading a virtual title's release now (e.g. while Play is importing the real item).</summary>
     public void Prewarm(VirtualRef r, string? releaseId = null)
     {
