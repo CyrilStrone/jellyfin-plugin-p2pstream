@@ -475,6 +475,7 @@ public sealed partial class VirtualSearchService
 
         var strmUrl = r.IsMovie ? _urls.Movie(r.TmdbId, request) : _urls.Episode(r.TmdbId, r.Season, r.Episode, request);
         var releases = new List<ReleaseCandidate>();
+        Task<List<ReleaseCandidate>>? waiting = null;
         try
         {
             if (_options.TryGetCached(mediaRequest, out var cached))
@@ -483,12 +484,38 @@ public sealed partial class VirtualSearchService
             }
             else
             {
-                releases = await _options.GetAsync(mediaRequest, ct).WaitAsync(PageBudget, ct).ConfigureAwait(false);
+                waiting = _options.GetAsync(mediaRequest, ct);
+                releases = await waiting.WaitAsync(PageBudget, ct).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is TimeoutException || (ex is OperationCanceledException && !ct.IsCancellationRequested))
         {
             _logger.LogInformation("Virtual page {Ref}: releases still loading", r);
+
+            // The search carries on in the background: pre-load the release it picks as soon as it has one, so Play
+            // pressed right after the page opens doesn't start from scratch.
+            if (waiting is not null)
+            {
+                var requestForWarm = mediaRequest;
+                _ = waiting.ContinueWith(
+                    t =>
+                    {
+                        if (t.IsCompletedSuccessfully && t.Result.Count > 0)
+                        {
+                            try
+                            {
+                                _resolver.Prewarm(requestForWarm, race: true);
+                            }
+                            catch (Exception)
+                            {
+                                // pre-loading is a nicety
+                            }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

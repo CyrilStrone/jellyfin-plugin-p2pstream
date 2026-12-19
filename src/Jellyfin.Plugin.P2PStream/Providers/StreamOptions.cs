@@ -364,213 +364,245 @@ public sealed class StreamOptions
     {
         try
         {
-            await EnrichAsync(request, CancellationToken.None).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(request.Title) && string.IsNullOrWhiteSpace(request.ImdbId))
+            var sourceFailed = false;
+            var list = await SearchOnceAsync(request, failed => sourceFailed = failed).ConfigureAwait(false);
+            if (list.Count == 0 && sourceFailed)
             {
-                // Without a title or IMDb id no source can search; don't record that as every source finding nothing.
-                throw new StreamNotFoundException("Couldn't look this title up on TMDB, so there's nothing to search for. Check the TMDB key, and the proxy if one is set.");
+                // A source that timed out says nothing about whether releases exist. Try once more straight away
+                // (slow sites often answer the next query quickly) instead of failing the first Play after a long wait.
+                _logger.LogInformation("Release search for {Request} had a source error and found nothing; trying once more", request);
+                await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+                sourceFailed = false;
+                list = await SearchOnceAsync(request, failed => sourceFailed = failed).ConfigureAwait(false);
             }
 
-            // Everything the sources returned, so releases from a slow source can be ranked in with them later.
-            var found = new List<ReleaseCandidate>();
-            var foundLock = new object();
-            var stamp = ListStamp();
-            var resultsIn = false; // the quick sources' list is made (a late arrival before that is merged into it)
-            void AddLate(string source, List<ReleaseCandidate> late)
+            if (list.Count == 0 && sourceFailed)
             {
-                List<ReleaseCandidate> merged;
-                bool listMade;
-                lock (foundLock)
-                {
-                    found = Dedupe(found.Concat(late));
-                    RememberAll(found);
-                    merged = Pick(ReleaseRanker.Rank(found, request));
-                    listMade = resultsIn;
-                }
-
-                // Only into a list that's still current (not one ranked under other settings, or already replaced).
-                if (merged.Count > 0 && _cache.TryGetValue(request.Key, out var current) && current.Rules == stamp && current.Rules == ListStamp())
-                {
-                    _cache[request.Key] = (current.At, merged, stamp);
-                    _logger.LogInformation("Added {Count} late releases from {Source} to {Request}", late.Count, source, request);
-                    FollowUp(); // their live counts too
-                }
-                else if (merged.Count > 0 && !_cache.ContainsKey(request.Key) && stamp == ListStamp() && listMade)
-                {
-                    // The quick sources found nothing, a slow one did: these releases are the list.
-                    _cache[request.Key] = (DateTime.UtcNow, merged, stamp);
-                    _nothingFound.TryRemove(request.Key + "|" + stamp, out _);
-                    _logger.LogInformation("Found {Count} releases from {Source} for {Request} after the others found none", merged.Count, source, request);
-                    FollowUp();
-                }
+                // Still no complete answer: don't remember "nothing found", so the next Play searches again.
+                _nothingFound.TryRemove(NothingFoundKey(request), out _);
+                _logger.LogWarning("Release search for {Request} still had a source error; it isn't remembered as nothing found", request);
             }
 
-            // The background live check: one at a time per title; releases that arrive late (a slow source) while it
-            // runs get another round. When it's done, whoever is looking at the title is told (StartStatus).
-            var followLock = new object();
-            var followRunning = false;
-            var followAgain = false;
-            Task lateSources = Task.CompletedTask;
-            var finished = 0;
-
-            // The list is complete once slow sources have all answered and their releases were checked too.
-            void FinishIfComplete()
-            {
-                lock (followLock)
-                {
-                    if (followRunning || !lateSources.IsCompleted)
-                    {
-                        return;
-                    }
-                }
-
-                if (Interlocked.Exchange(ref finished, 1) == 1)
-                {
-                    return;
-                }
-
-                _liveChecking.TryRemove(request.Key, out _);
-                NotifyLiveCheckFinished(request);
-            }
-
-            void FollowUp()
-            {
-                if (Plugin.Instance?.Configuration.CheckLiveSeeders != true)
-                {
-                    return;
-                }
-
-                lock (followLock)
-                {
-                    if (followRunning)
-                    {
-                        followAgain = true;
-                        return;
-                    }
-
-                    followRunning = true;
-                }
-
-                _liveChecking[request.Key] = 0;
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        while (true)
-                        {
-                            List<ReleaseCandidate> ranked;
-                            lock (foundLock)
-                            {
-                                ranked = ReleaseRanker.Rank(found, request);
-                            }
-
-                            await CheckLiveSeedersAsync(ranked, request, followUp: true).ConfigureAwait(false);
-                            List<ReleaseCandidate> merged;
-                            lock (foundLock)
-                            {
-                                merged = Pick(ReleaseRanker.Rank(found, request));
-                            }
-
-                            if (merged.Count > 0 && _cache.TryGetValue(request.Key, out var current) && current.Rules == stamp && current.Rules == ListStamp())
-                            {
-                                _cache[request.Key] = (current.At, merged, stamp);
-                            }
-
-                            lock (followLock)
-                            {
-                                if (!followAgain)
-                                {
-                                    break;
-                                }
-
-                                followAgain = false;
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug(ex, "Background seeder check for {Request} failed", request);
-                    }
-                    finally
-                    {
-                        lock (followLock)
-                        {
-                            followRunning = false;
-                            followAgain = false;
-                        }
-
-                        FinishIfComplete();
-                    }
-                });
-            }
-
-            var results = await _sources.SearchAsync(request, CancellationToken.None, AddLate, t => lateSources = t).ConfigureAwait(false);
-            List<ReleaseCandidate> list;
-            lock (foundLock)
-            {
-                found = Dedupe(found.Concat(results));
-                RememberAll(found);
-            }
-
-            // Sites' seeder counts are often stale (one listed 288 seeders for a torrent with one): ask the trackers for
-            // the top releases' real counts, then rank again. A release the new order brings to the top is checked too.
-            if (Plugin.Instance?.Configuration.CheckLiveSeeders == true)
-            {
-                await CheckLiveSeedersAsync(ReleaseRanker.Rank(found, request), request).ConfigureAwait(false);
-            }
-
-            lock (foundLock)
-            {
-                list = Pick(ReleaseRanker.Rank(found, request));
-            }
-
-            if (list.Count > 0)
-            {
-                _cache[request.Key] = (DateTime.UtcNow, list, ListStamp()); // an empty result (sources down, VPN off) isn't kept, so the next try searches again
-                TrimCache();
-
-                // The quick check above has to fit in the time a title page waits; the releases it didn't reach are
-                // checked in the background, so the next look at the list (and a fallback) has their live counts.
-                FollowUp();
-                _ = lateSources.ContinueWith(_ => FinishIfComplete(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-            }
-
-            if (list.Count == 0)
-            {
-                NotifyLiveCheckFinished(request, found: false); // anyone told "you'll get a message" hears the outcome
-                _nothingFound[request.Key + "|" + stamp] = DateTime.UtcNow;
-                foreach (var old in _nothingFound.Where(e => DateTime.UtcNow - e.Value >= NothingFoundFor).ToList())
-                {
-                    _nothingFound.TryRemove(old.Key, out _);
-                }
-            }
-            else
-            {
-                _nothingFound.TryRemove(request.Key + "|" + stamp, out _);
-            }
-
-            List<ReleaseCandidate> arrived;
-            lock (foundLock)
-            {
-                resultsIn = true; // from now on a late arrival into an empty result makes the list itself
-                arrived = list.Count == 0 ? Pick(ReleaseRanker.Rank(found, request)) : [];
-            }
-
-            // A slow source answered in the moment between the empty list and the line above.
-            if (arrived.Count > 0 && !_cache.ContainsKey(request.Key) && stamp == ListStamp())
-            {
-                _cache[request.Key] = (DateTime.UtcNow, arrived, stamp);
-                _nothingFound.TryRemove(request.Key + "|" + stamp, out _);
-                list = arrived;
-            }
-
-            _logger.LogInformation("Found {Count} streams for {Request}", list.Count, request);
             return list;
         }
         finally
         {
             _inflight.TryRemove(request.Key, out _);
         }
+    }
+
+    private async Task<List<ReleaseCandidate>> SearchOnceAsync(MediaRequest request, Action<bool> setSourceFailed)
+    {
+        var sourceFailed = false;
+        await EnrichAsync(request, CancellationToken.None).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(request.Title) && string.IsNullOrWhiteSpace(request.ImdbId))
+        {
+            // Without a title or IMDb id no source can search; don't record that as every source finding nothing.
+            throw new StreamNotFoundException("Couldn't look this title up on TMDB, so there's nothing to search for. Check the TMDB key, and the proxy if one is set.");
+        }
+
+        // Everything the sources returned, so releases from a slow source can be ranked in with them later.
+        var found = new List<ReleaseCandidate>();
+        var foundLock = new object();
+        var stamp = ListStamp();
+        var resultsIn = false; // the quick sources' list is made (a late arrival before that is merged into it)
+        void AddLate(string source, List<ReleaseCandidate> late)
+        {
+            List<ReleaseCandidate> merged;
+            bool listMade;
+            lock (foundLock)
+            {
+                found = Dedupe(found.Concat(late));
+                RememberAll(found);
+                merged = Pick(ReleaseRanker.Rank(found, request));
+                listMade = resultsIn;
+            }
+
+            // Only into a list that's still current (not one ranked under other settings, or already replaced).
+            if (merged.Count > 0 && _cache.TryGetValue(request.Key, out var current) && current.Rules == stamp && current.Rules == ListStamp())
+            {
+                _cache[request.Key] = (current.At, merged, stamp);
+                _logger.LogInformation("Added {Count} late releases from {Source} to {Request}", late.Count, source, request);
+                FollowUp(); // their live counts too
+            }
+            else if (merged.Count > 0 && !_cache.ContainsKey(request.Key) && stamp == ListStamp() && listMade)
+            {
+                // The quick sources found nothing, a slow one did: these releases are the list.
+                _cache[request.Key] = (DateTime.UtcNow, merged, stamp);
+                _nothingFound.TryRemove(request.Key + "|" + stamp, out _);
+                _logger.LogInformation("Found {Count} releases from {Source} for {Request} after the others found none", merged.Count, source, request);
+                FollowUp();
+            }
+        }
+
+        // The background live check: one at a time per title; releases that arrive late (a slow source) while it
+        // runs get another round. When it's done, whoever is looking at the title is told (StartStatus).
+        var followLock = new object();
+        var followRunning = false;
+        var followAgain = false;
+        Task lateSources = Task.CompletedTask;
+        var finished = 0;
+
+        // The list is complete once slow sources have all answered and their releases were checked too.
+        void FinishIfComplete()
+        {
+            lock (followLock)
+            {
+                if (followRunning || !lateSources.IsCompleted)
+                {
+                    return;
+                }
+            }
+
+            if (Interlocked.Exchange(ref finished, 1) == 1)
+            {
+                return;
+            }
+
+            _liveChecking.TryRemove(request.Key, out _);
+            NotifyLiveCheckFinished(request);
+        }
+
+        void FollowUp()
+        {
+            if (Plugin.Instance?.Configuration.CheckLiveSeeders != true)
+            {
+                return;
+            }
+
+            lock (followLock)
+            {
+                if (followRunning)
+                {
+                    followAgain = true;
+                    return;
+                }
+
+                followRunning = true;
+            }
+
+            _liveChecking[request.Key] = 0;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        List<ReleaseCandidate> ranked;
+                        lock (foundLock)
+                        {
+                            ranked = ReleaseRanker.Rank(found, request);
+                        }
+
+                        await CheckLiveSeedersAsync(ranked, request, followUp: true).ConfigureAwait(false);
+                        List<ReleaseCandidate> merged;
+                        lock (foundLock)
+                        {
+                            merged = Pick(ReleaseRanker.Rank(found, request));
+                        }
+
+                        if (merged.Count > 0 && _cache.TryGetValue(request.Key, out var current) && current.Rules == stamp && current.Rules == ListStamp())
+                        {
+                            _cache[request.Key] = (current.At, merged, stamp);
+                        }
+
+                        lock (followLock)
+                        {
+                            if (!followAgain)
+                            {
+                                break;
+                            }
+
+                            followAgain = false;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Background seeder check for {Request} failed", request);
+                }
+                finally
+                {
+                    lock (followLock)
+                    {
+                        followRunning = false;
+                        followAgain = false;
+                    }
+
+                    FinishIfComplete();
+                }
+            });
+        }
+
+        var results = await _sources.SearchAsync(request, CancellationToken.None, AddLate, t => lateSources = t, failed =>
+        {
+            sourceFailed = failed;
+            setSourceFailed(failed);
+        }).ConfigureAwait(false);
+        List<ReleaseCandidate> list;
+        lock (foundLock)
+        {
+            found = Dedupe(found.Concat(results));
+            RememberAll(found);
+        }
+
+        // Sites' seeder counts are often stale (one listed 288 seeders for a torrent with one): ask the trackers for
+        // the top releases' real counts, then rank again. A release the new order brings to the top is checked too.
+        if (Plugin.Instance?.Configuration.CheckLiveSeeders == true)
+        {
+            await CheckLiveSeedersAsync(ReleaseRanker.Rank(found, request), request).ConfigureAwait(false);
+        }
+
+        lock (foundLock)
+        {
+            list = Pick(ReleaseRanker.Rank(found, request));
+        }
+
+        if (list.Count > 0)
+        {
+            _cache[request.Key] = (DateTime.UtcNow, list, ListStamp()); // an empty result (sources down, VPN off) isn't kept, so the next try searches again
+            TrimCache();
+
+            // The quick check above has to fit in the time a title page waits; the releases it didn't reach are
+            // checked in the background, so the next look at the list (and a fallback) has their live counts.
+            FollowUp();
+            _ = lateSources.ContinueWith(_ => FinishIfComplete(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+
+        if (list.Count == 0)
+        {
+            NotifyLiveCheckFinished(request, found: false); // anyone told "you'll get a message" hears the outcome
+            if (!sourceFailed)
+            {
+                _nothingFound[request.Key + "|" + stamp] = DateTime.UtcNow;
+                foreach (var old in _nothingFound.Where(e => DateTime.UtcNow - e.Value >= NothingFoundFor).ToList())
+                {
+                    _nothingFound.TryRemove(old.Key, out _);
+                }
+            }
+        }
+        else
+        {
+            _nothingFound.TryRemove(request.Key + "|" + stamp, out _);
+        }
+
+        List<ReleaseCandidate> arrived;
+        lock (foundLock)
+        {
+            resultsIn = true; // from now on a late arrival into an empty result makes the list itself
+            arrived = list.Count == 0 ? Pick(ReleaseRanker.Rank(found, request)) : [];
+        }
+
+        // A slow source answered in the moment between the empty list and the line above.
+        if (arrived.Count > 0 && !_cache.ContainsKey(request.Key) && stamp == ListStamp())
+        {
+            _cache[request.Key] = (DateTime.UtcNow, arrived, stamp);
+            _nothingFound.TryRemove(request.Key + "|" + stamp, out _);
+            list = arrived;
+        }
+
+        _logger.LogInformation("Found {Count} streams for {Request}", list.Count, request);
+        return list;
     }
 }
 

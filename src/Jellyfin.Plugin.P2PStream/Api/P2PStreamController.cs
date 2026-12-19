@@ -940,7 +940,27 @@ public class P2PStreamController : ControllerBase
         ResolvedStream resolved;
         try
         {
-            resolved = await _resolver.ResolveAsync(req, release, HttpContext.RequestAborted, remember: !probe).ConfigureAwait(false);
+            // Jellyfin re-probes every .strm item while answering PlaybackInfo, before the app gets its Play answer.
+            // If the release isn't ready yet, don't make the app wait through the whole start-up race (and time out with
+            // "unable to load this item"): answer the check quickly, while the release keeps starting in the background
+            // for the real playback request that comes right after.
+            if (!probe && PlaybackInfoWindow.IsActive(req.Key))
+            {
+                var starting = _resolver.StartInBackgroundAsync(req);
+                try
+                {
+                    resolved = await starting.WaitAsync(TimeSpan.FromSeconds(4), HttpContext.RequestAborted).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    _logger.LogInformation("Release for {Request} is still starting; ending Jellyfin's stream check so Play can proceed", req);
+                    return Problem("The release is still starting; playback will continue as soon as it is ready.", statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            }
+            else
+            {
+                resolved = await _resolver.ResolveAsync(req, release, HttpContext.RequestAborted, remember: !probe).ConfigureAwait(false);
+            }
         }
         catch (StreamNotFoundException ex)
         {
@@ -1036,26 +1056,47 @@ public class P2PStreamController : ControllerBase
             }
 
             // Jellyfin's stream check waits as long as it takes; through a dead torrent that's forever, and every later
-            // attempt to play the title queues behind it. If no data arrives for a minute, end the check instead.
-            using var stall = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+            // attempt to play the title queues behind it. A capped check also gets a time limit: whatever header arrived
+            // (a few KB is enough for MKV tracks) is sent, then the response ends so ffprobe answers and Play isn't held up.
+            using var checkRead = CancellationTokenSource.CreateLinkedTokenSource(aborted);
             var sinceTouch = Stopwatch.StartNew();
+            var checkClock = cutAt > 0 ? Stopwatch.StartNew() : null;
+            long sent = 0;
             while (remaining > cutAt)
             {
+                var readToken = aborted;
                 if (cutAt > 0)
                 {
-                    stall.CancelAfter(CheckStallLimit);
+                    var left = PlaybackInfoWindow.CheckTimeLimit - checkClock!.Elapsed;
+                    if (left <= TimeSpan.Zero)
+                    {
+                        _logger.LogInformation(
+                            "Ending Jellyfin's stream check for {File} after {Seconds:0.0} s ({Kb} KB sent of {Want} MB) so Play isn't held up",
+                            Path.GetFileName(file.Path),
+                            checkClock.Elapsed.TotalSeconds,
+                            sent >> 10,
+                            PlaybackInfoWindow.CheckBytes >> 20);
+                        break;
+                    }
+
+                    checkRead.CancelAfter(left < CheckStallLimit ? left : CheckStallLimit);
+                    readToken = checkRead.Token;
                 }
 
                 int read;
                 try
                 {
-                    read = await lease.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining - cutAt)), cutAt > 0 ? stall.Token : aborted).ConfigureAwait(false);
+                    read = await lease.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining - cutAt)), readToken).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (stall.IsCancellationRequested && !aborted.IsCancellationRequested)
+                catch (OperationCanceledException) when (cutAt > 0 && checkRead.IsCancellationRequested && !aborted.IsCancellationRequested)
                 {
-                    _logger.LogWarning("Jellyfin's stream check got no data for {Seconds} s from {File}; ended it so the title isn't held up", (int)CheckStallLimit.TotalSeconds, Path.GetFileName(file.Path));
-                    HttpContext.Abort();
-                    return;
+                    _logger.LogInformation(
+                        "Ending Jellyfin's stream check for {File} after {Seconds:0.0} s ({Kb} KB sent of {Want} MB) so Play isn't held up",
+                        Path.GetFileName(file.Path),
+                        checkClock!.Elapsed.TotalSeconds,
+                        sent >> 10,
+                        PlaybackInfoWindow.CheckBytes >> 20);
+                    break;
                 }
 
                 if (read == 0)
@@ -1065,6 +1106,7 @@ public class P2PStreamController : ControllerBase
 
                 await Response.Body.WriteAsync(buffer.AsMemory(0, read), aborted).ConfigureAwait(false);
                 remaining -= read;
+                sent += read;
 
                 if (sinceTouch.Elapsed > TimeSpan.FromSeconds(10))
                 {

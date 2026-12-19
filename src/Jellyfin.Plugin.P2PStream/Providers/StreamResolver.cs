@@ -61,7 +61,8 @@ public sealed class StreamResolver
     private readonly ConcurrentDictionary<string, DateTime> _deadHashes = new(StringComparer.OrdinalIgnoreCase);
 
     // A release counts as downloading once this much arrives within FlowWindow of starting (about 100 KB/s).
-    private static readonly TimeSpan FlowWindow = TimeSpan.FromSeconds(30);
+    // Kept short so a Play request isn't held for half a minute before a slow release is passed over.
+    private static readonly TimeSpan FlowWindow = TimeSpan.FromSeconds(15);
     private const long FlowBytes = 3L << 20;
 
     /// <param name="nextEpisode">
@@ -362,6 +363,34 @@ public sealed class StreamResolver
         finally
         {
             gate.Release();
+        }
+    }
+
+    // Background starts triggered by Jellyfin's forced stream check during PlaybackInfo: the check can give up waiting
+    // (so the app gets its Play answer), while the release keeps starting for the playback request that follows.
+    private readonly ConcurrentDictionary<string, Task<ResolvedStream>> _starting = new();
+
+    /// <summary>
+    /// Starts resolving/playing the title without tying it to the caller's request: if the caller stops waiting, the
+    /// release still starts, and the next caller (the real playback request) finds it ready.
+    /// </summary>
+    public Task<ResolvedStream> StartInBackgroundAsync(MediaRequest req)
+    {
+        var task = _starting.GetOrAdd(req.Key, key => StartDetachedAsync(req, key));
+        _ = task.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        return task;
+    }
+
+    private async Task<ResolvedStream> StartDetachedAsync(MediaRequest req, string key)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            return await ResolveAsync(req, null, timeout.Token, remember: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            _starting.TryRemove(key, out _);
         }
     }
 
@@ -822,6 +851,18 @@ public sealed class StreamResolver
     {
         try
         {
+            // A version someone picked: check the listed size before adding the torrent. Adding it first and checking
+            // after meant a too-big 4K release briefly took its whole size on disk (and, on a nearly full drive, could
+            // push the title being played toward a write failure) just to be removed again.
+            if (chosenByUser && req.Kind == MediaKind.Movie && release.Size > 0 && DiskSpace.FreeForDownloads() is long freeBefore
+                && !DiskSpace.Fits(release.Size + DiskSpace.Margin, freeBefore, _engine.PromisedBytes(), _engine.ReclaimableBytes()))
+            {
+                var promised = _engine.PromisedBytes();
+                var left = Math.Max(0, freeBefore - promised);
+                var playing = promised > 0 ? " once what's already playing has finished downloading" : string.Empty;
+                throw new NotEnoughSpaceException($"Not enough disk space for \"{release.Title}\": it needs {DiskSpace.Gb(release.Size)} and {DiskSpace.Gb(left)} is free{playing}. Pick a smaller version, or free some space.");
+            }
+
             _logger.LogInformation("Trying {Release} from {Origin} ({Seeders}{Live:l} seeders) for {Request}", release.Title, release.Origin, release.Seeders, release.LiveSeeders ? " live" : string.Empty, req);
             var source = await _torznab.ToSourceAsync(release, ct).ConfigureAwait(false);
 
@@ -897,6 +938,7 @@ public sealed class StreamResolver
         (_dead.TryGetValue(StreamOptions.IdFor(r), out var at) && DateTime.UtcNow - at < DeadFor)
         || (!string.IsNullOrEmpty(r.InfoHash) && _deadHashes.TryGetValue(r.InfoHash, out var hashAt) && DateTime.UtcNow - hashAt < DeadFor);
 
+
     private void MarkDead(ReleaseCandidate release, string infoHash)
     {
         _dead[StreamOptions.IdFor(release)] = DateTime.UtcNow;
@@ -909,14 +951,15 @@ public sealed class StreamResolver
     /// than <see cref="FlowBytes"/>. Reading the start is what makes the torrent fetch it. A start already on disk passes
     /// at once.
     /// </summary>
-    private async Task<bool> DataFlowsAsync(TorrentSession session, int index, MediaRequest req, CancellationToken ct, string? label = null)
+    private async Task<bool> DataFlowsAsync(TorrentSession session, int index, MediaRequest req, CancellationToken ct, string? label = null, TimeSpan? flowWindow = null)
     {
         var file = session.Manager.Files[index];
+        var windowTime = flowWindow ?? FlowWindow;
         var seconds = req.Kind == MediaKind.Movie ? 7200.0 : 3000.0;
         var needRate = file.Length / seconds;                            // bytes per second the video plays at, roughly
-        var needBytes = Math.Max(FlowBytes, (long)(needRate * 0.5 * FlowWindow.TotalSeconds));
+        var needBytes = Math.Max(FlowBytes, (long)(needRate * 0.5 * windowTime.TotalSeconds));
         using var window = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        window.CancelAfter(FlowWindow);
+        window.CancelAfter(windowTime);
         var before = session.Manager.Monitor.DataBytesReceived;
         var sw = Stopwatch.StartNew();
         try
@@ -990,18 +1033,18 @@ public sealed class StreamResolver
             // not a verdict on this release.
             ct.ThrowIfCancellationRequested();
             NetworkGuard.Require();
-            LogNotDownloading(session, before, needRate, req, label, read.IsFaulted ? read.Exception?.GetBaseException() : null);
+            LogNotDownloading(session, before, needRate, req, label, windowTime, read.IsFaulted ? read.Exception?.GetBaseException() : null);
             return false;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             NetworkGuard.Require();
-            LogNotDownloading(session, before, needRate, req, label);
+            LogNotDownloading(session, before, needRate, req, label, windowTime);
             return false;
         }
     }
 
-    private void LogNotDownloading(TorrentSession session, long before, double needRate, MediaRequest req, string? label, Exception? failure = null)
+    private void LogNotDownloading(TorrentSession session, long before, double needRate, MediaRequest req, string? label, TimeSpan windowTime, Exception? failure = null)
     {
         if (failure is not null)
         {
@@ -1016,9 +1059,9 @@ public sealed class StreamResolver
             "{Name} is too slow to play ({Kb} KB in {Seconds} s; it needs about {Need} KB/s); trying the next release",
             session.Manager.Torrent?.Name ?? session.InfoHash,
             got >> 10,
-            (int)FlowWindow.TotalSeconds,
+            (int)windowTime.TotalSeconds,
             (int)(needRate / 1024));
-        _status.Report(req, $"{label ?? "This release"} is too slow ({Speed((long)(got / FlowWindow.TotalSeconds))}; it needs about {Speed((long)needRate)})");
+        _status.Report(req, $"{label ?? "This release"} is too slow ({Speed((long)(got / windowTime.TotalSeconds))}; it needs about {Speed((long)needRate)})");
     }
 
     /// <summary>
@@ -1062,13 +1105,21 @@ public sealed class StreamResolver
 
         try
         {
+            // A remembered pick that isn't running any more (e.g. after a server restart or idle clean-up) would have
+            // to be restored and waited on before it can be judged dead; skip it and pick from a fresh search instead.
+            if (_engine.Peek(entry.InfoHash) is null)
+            {
+                _logger.LogInformation("Remembered release for {Request} isn't running; picking from a fresh search", req);
+                return null;
+            }
+
             var session = await _engine.GetOrRestoreAsync(entry.InfoHash, ct).ConfigureAwait(false);
             if (session is not null && entry.FileIndex < session.Manager.Files.Count)
             {
                 // Auto's remembered pick: if it has stopped downloading (its swarm died), search again instead.
                 // Only before playback: not on every range request (seeks) of a title that is already playing, nor
-                // when a paused one carries on.
-                if (!entry.Chosen && session.FilesBeingWatched.Count == 0 && !TorrentEngine.IsPlaying(session) && !await DataFlowsAsync(session, entry.FileIndex, req, ct).ConfigureAwait(false))
+                // when a paused one carries on. A shorter look than a fresh start: the user is already waiting on Play.
+                if (!entry.Chosen && session.FilesBeingWatched.Count == 0 && !TorrentEngine.IsPlaying(session) && !await DataFlowsAsync(session, entry.FileIndex, req, ct, flowWindow: TimeSpan.FromSeconds(10)).ConfigureAwait(false))
                 {
                     _deadHashes[entry.InfoHash] = DateTime.UtcNow;
                     _logger.LogWarning("{Title} (remembered for {Request}) isn't downloading any more; picking another release", entry.Title, req);

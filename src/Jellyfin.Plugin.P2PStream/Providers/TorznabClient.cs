@@ -39,12 +39,13 @@ public sealed class TorznabClient
     /// Searches every enabled indexer for a movie or episode. Tries the most precise query first
     /// (IMDb id), then falls back to text, then (for episodes) season packs.
     /// </summary>
-    public async Task<List<ReleaseCandidate>> SearchAsync(MediaRequest req, CancellationToken ct)
+    /// <param name="onSourceFailed">Called with true when an indexer couldn't be reached or returned an error (not when it answered with no results).</param>
+    public async Task<List<ReleaseCandidate>> SearchAsync(MediaRequest req, CancellationToken ct, Action<bool>? onSourceFailed = null)
     {
         var stages = BuildStages(req);
         foreach (var stage in stages)
         {
-            var results = await SearchAllAsync(stage, ct).ConfigureAwait(false);
+            var results = await SearchAllAsync(stage, ct, onSourceFailed).ConfigureAwait(false);
             if (results.Count > 0)
             {
                 _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type}", results.Count, req, stage["t"]);
@@ -172,7 +173,7 @@ public sealed class TorznabClient
         return stages;
     }
 
-    private async Task<List<ReleaseCandidate>> SearchAllAsync(Dictionary<string, string> query, CancellationToken ct)
+    private async Task<List<ReleaseCandidate>> SearchAllAsync(Dictionary<string, string> query, CancellationToken ct, Action<bool>? onSourceFailed = null)
     {
         var indexers = Config.Indexers.Where(i => i.Enabled && !string.IsNullOrWhiteSpace(i.Url)).ToList();
         if (indexers.Count == 0)
@@ -180,7 +181,7 @@ public sealed class TorznabClient
             throw new StreamNotFoundException("No Torznab indexers are configured");
         }
 
-        var results = await Task.WhenAll(indexers.Select(i => SearchIndexerAsync(i, query, ct))).ConfigureAwait(false);
+        var results = await Task.WhenAll(indexers.Select(i => SearchIndexerAsync(i, query, ct, onSourceFailed))).ConfigureAwait(false);
 
         // De-duplicate across indexers by info hash (or title), keeping the best-seeded copy.
         return results.SelectMany(r => r)
@@ -189,7 +190,7 @@ public sealed class TorznabClient
             .ToList();
     }
 
-    private async Task<List<ReleaseCandidate>> SearchIndexerAsync(TorznabIndexer indexer, Dictionary<string, string> query, CancellationToken ct)
+    private async Task<List<ReleaseCandidate>> SearchIndexerAsync(TorznabIndexer indexer, Dictionary<string, string> query, CancellationToken ct, Action<bool>? onSourceFailed = null)
     {
         var url = new StringBuilder(indexer.Url.Trim());
         url.Append(indexer.Url.Contains('?', StringComparison.Ordinal) ? '&' : '?');
@@ -201,29 +202,35 @@ public sealed class TorznabClient
         url.Append(string.Join('&', query.Select(kv => kv.Key + "=" + Uri.EscapeDataString(kv.Value))));
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+
+        // Kept under SourceHub's 20 s wait, so a slow indexer ends cleanly here and is reported as a source
+        // failure (and searched again on the next try) instead of being left running and looking like "no results".
+        timeout.CancelAfter(TimeSpan.FromSeconds(18));
         var name = string.IsNullOrWhiteSpace(indexer.Name) ? indexer.Url : indexer.Name;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             var xml = await HttpClients.Default.GetStringAsync(new Uri(url.ToString()), timeout.Token).ConfigureAwait(false);
-            var results = Parse(xml, name);
+            var results = Parse(xml, name, onSourceFailed);
             _health.Success(name, results.Count, sw.ElapsedMilliseconds);
             return results;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            onSourceFailed?.Invoke(true);
             _health.Failure(name, ex, sw.ElapsedMilliseconds);
             _logger.LogWarning("Indexer {Name} failed: {Message}", indexer.Name, ex.Message);
             return [];
         }
     }
 
-    internal List<ReleaseCandidate> Parse(string xml, string indexerName)
+    internal List<ReleaseCandidate> Parse(string xml, string indexerName, Action<bool>? onSourceFailed = null)
     {
         var doc = XDocument.Parse(xml);
         if (doc.Root?.Name.LocalName == "error")
         {
+            // An indexer that refuses a query type (RuTracker doesn't do IMDb-id searches) still answers: the next
+            // search stage (title + year) is the one that matters. Not counted as a source failure.
             _logger.LogWarning("Indexer {Name} returned error: {Error}", indexerName, (string?)doc.Root.Attribute("description"));
             return [];
         }

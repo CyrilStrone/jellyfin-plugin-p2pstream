@@ -5,14 +5,19 @@ namespace Jellyfin.Plugin.P2PStream.Providers;
 /// <summary>
 /// Marks the titles Jellyfin is answering a Play request (PlaybackInfo) for. For a .strm item Jellyfin always re-checks
 /// the stream at that point (a full metadata refresh with ffprobe), analysing up to 200 s of video with its default
-/// settings: through a torrent that took over 6 minutes for a 4K release. While a title is marked, the play endpoint ends
-/// a from-the-start read after <see cref="CheckBytes"/>, so that check finishes with what it found (ffprobe treats the end
-/// as end of file), much like the plugin's own 10-second checks. Playback itself only starts after the answer.
+/// settings. ffprobe only needs the container header (a few KB for MKV) to list the tracks and running time; waiting for
+/// the whole 40 MB it used to get took minutes on a slow first start, so TV apps timed out with "unable to load this
+/// item". While a title is marked, the play endpoint gives a from-the-start read only the first <see cref="CheckBytes"/>
+/// and at most <see cref="CheckTimeLimit"/>: ffprobe treats the end as end of file and answers with the tracks it found.
+/// Playback itself only starts after the answer and is not limited.
 /// </summary>
 public static class PlaybackInfoWindow
 {
     /// <summary>How much of the start of a release Jellyfin's check gets.</summary>
-    public const long CheckBytes = 40L << 20;
+    public const long CheckBytes = 2L << 20;
+
+    /// <summary>How long Jellyfin's check may spend reading the release before it's ended early.</summary>
+    public static readonly TimeSpan CheckTimeLimit = TimeSpan.FromSeconds(8);
 
     private static readonly ConcurrentDictionary<string, int> Active = new();
 

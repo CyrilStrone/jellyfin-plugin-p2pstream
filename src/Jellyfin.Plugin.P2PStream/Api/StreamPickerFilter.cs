@@ -99,14 +99,16 @@ public sealed partial class StreamPickerFilter : IAsyncActionFilter
         // chosen version is pinned, so they're that release's.
         if (playItem is not null && playRequest is not null)
         {
-            await _subtitles.EnsureAsync(playItem, playRequest, TimeSpan.FromSeconds(12), http.RequestAborted).ConfigureAwait(false);
+            await _subtitles.EnsureAsync(playItem, playRequest, TimeSpan.FromSeconds(4), http.RequestAborted).ConfigureAwait(false);
 
             // No subtitle in the plugin's language: ask Jellyfin's subtitle providers for one (only for what's played).
-            await _missingSubtitles.EnsureAsync(playItem, playRequest, TimeSpan.FromSeconds(8), http.RequestAborted).ConfigureAwait(false);
+            // Both only wait a few seconds: a slow lookup carries on in the background and is there next time; Play
+            // must not be held up before Jellyfin's own stream check even starts.
+            await _missingSubtitles.EnsureAsync(playItem, playRequest, TimeSpan.FromSeconds(3), http.RequestAborted).ConfigureAwait(false);
         }
         else if (playItem is not null && StreamPicker.TryGetTorrentFile(playItem, out var addedHash, out var addedIndex))
         {
-            await _subtitles.EnsureForTorrentAsync(playItem, addedHash, addedIndex, TimeSpan.FromSeconds(12), http.RequestAborted).ConfigureAwait(false);
+            await _subtitles.EnsureForTorrentAsync(playItem, addedHash, addedIndex, TimeSpan.FromSeconds(4), http.RequestAborted).ConfigureAwait(false);
         }
 
         // Apps look a chosen version up as an item before playing it: answer with the title it belongs to.

@@ -36,8 +36,20 @@ public sealed class SourceHub
 
     /// <param name="onLate">Called with the releases of a source that answered after the search went on without it.</param>
     /// <param name="lateDone">Given a task that completes once every such slow source has answered (or failed) and its releases were handed over.</param>
-    public Task<List<ReleaseCandidate>> SearchAsync(MediaRequest request, CancellationToken ct, Action<string, List<ReleaseCandidate>>? onLate = null, Action<Task>? lateDone = null)
-        => RunAsync(p => p.SearchAsync(request, ct), () => _torznab.SearchAsync(request, ct), f => RssFeedSource.SearchAsync(f, request, ct), request.ToString(), ct, waitForAll: false, onLate, lateDone);
+    /// <param name="onSourceFailed">Called once before returning, with true when any source failed or timed out and its results are missing.</param>
+    public Task<List<ReleaseCandidate>> SearchAsync(MediaRequest request, CancellationToken ct, Action<string, List<ReleaseCandidate>>? onLate = null, Action<Task>? lateDone = null, Action<bool>? onSourceFailed = null)
+    {
+        var failed = 0;
+        void MarkFailed() => Interlocked.Exchange(ref failed, 1);
+        Task<List<ReleaseCandidate>> TorznabSearch() => _torznab.SearchAsync(request, ct, f =>
+        {
+            if (f)
+            {
+                MarkFailed();
+            }
+        });
+        return RunAsync(p => p.SearchAsync(request, ct), TorznabSearch, f => RssFeedSource.SearchAsync(f, request, ct), request.ToString(), ct, waitForAll: false, onLate, lateDone, MarkFailed, () => onSourceFailed?.Invoke(Volatile.Read(ref failed) != 0));
+    }
 
     // The settings page's test search waits for every source, so it can report each one.
     public Task<List<ReleaseCandidate>> SearchTextAsync(string query, CancellationToken ct)
@@ -51,7 +63,9 @@ public sealed class SourceHub
         CancellationToken ct,
         bool waitForAll,
         Action<string, List<ReleaseCandidate>>? onLate = null,
-        Action<Task>? lateDone = null)
+        Action<Task>? lateDone = null,
+        Action? markFailed = null,
+        Action? report = null)
     {
         if (!HasSources)
         {
@@ -59,17 +73,17 @@ public sealed class SourceHub
         }
 
         var named = _providers.Where(p => p.Enabled)
-            .Select(p => (Name: p.Name, Task: GuardAsync(p.Name, () => providerSearch(p), ct, waitForAll)))
+            .Select(p => (Name: p.Name, Task: GuardAsync(p.Name, () => providerSearch(p), ct, waitForAll, markFailed)))
             .ToList();
         if (_torznab.HasIndexers)
         {
-            named.Add(("Torznab", GuardAsync("Torznab", torznabSearch, ct, waitForAll)));
+            named.Add(("Torznab", GuardAsync("Torznab", torznabSearch, ct, waitForAll, markFailed)));
         }
 
         foreach (var feed in EnabledFeeds)
         {
             var name = FeedName(feed);
-            named.Add((name, GuardAsync(name, () => feedSearch(feed), ct, waitForAll)));
+            named.Add((name, GuardAsync(name, () => feedSearch(feed), ct, waitForAll, markFailed)));
         }
 
         var tasks = named.Select(n => n.Task).ToList();
@@ -122,6 +136,7 @@ public sealed class SourceHub
 
         var results = tasks.Where(t => t.IsCompletedSuccessfully).SelectMany(t => t.Result).ToList();
         _logger.LogDebug("Sources returned {Count} results for {What}", results.Count, what);
+        report?.Invoke();
 
         // The same torrent often turns up on several sources. Keep the copy with the most seeders.
         return results
@@ -157,7 +172,7 @@ public sealed class SourceHub
         }
     }
 
-    private async Task<List<ReleaseCandidate>> GuardAsync(string name, Func<Task<List<ReleaseCandidate>>> search, CancellationToken ct, bool evenIfResting)
+    private async Task<List<ReleaseCandidate>> GuardAsync(string name, Func<Task<List<ReleaseCandidate>>> search, CancellationToken ct, bool evenIfResting, Action? markFailed = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var recordHere = name != "Torznab"; // Torznab indexers record their own health, one by one
@@ -179,6 +194,7 @@ public sealed class SourceHub
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            markFailed?.Invoke();
             if (recordHere)
             {
                 _health.Failure(name, ex, sw.ElapsedMilliseconds);
