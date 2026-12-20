@@ -717,7 +717,7 @@ public sealed class StreamResolver
     /// <summary>
     /// Picks the video file to play: the matching episode, or the largest video for movies.
     /// </summary>
-    public static int PickFile(TorrentManager manager, MediaRequest? req)
+    public static int PickFile(TorrentManager manager, MediaRequest? req, int episodeOffset = 0)
     {
         var videos = manager.Files
             .Select((f, i) => (File: f, Index: i))
@@ -730,8 +730,9 @@ public sealed class StreamResolver
 
         if (req?.Kind == MediaKind.Episode)
         {
+            var wanted = req.Episode + episodeOffset;
             var match = videos
-                .Where(x => ReleaseRanker.ContainsEpisode(x.File.Path, req.Season, req.Episode))
+                .Where(x => ReleaseRanker.ContainsEpisode(x.File.Path, req.Season, wanted))
                 .OrderByDescending(x => x.File.Length)
                 .FirstOrDefault();
             if (match.File is not null)
@@ -740,7 +741,7 @@ public sealed class StreamResolver
             }
 
             // Single-episode torrent whose files aren't named by episode.
-            return videos.Count == 1 && ReleaseRanker.ContainsEpisode(manager.Torrent?.Name ?? string.Empty, req.Season, req.Episode)
+            return videos.Count == 1 && ReleaseRanker.ContainsEpisode(manager.Torrent?.Name ?? string.Empty, req.Season, wanted)
                 ? videos[0].Index
                 : -1;
         }
@@ -756,7 +757,8 @@ public sealed class StreamResolver
 
             // The torrent is already running, but pick the file for THIS request: a season pack serves a different
             // file for each episode (the remembered index is only the one it was first started for).
-            var index = session is null ? -1 : PickFile(session.Manager, req);
+            var offset = _options.FindRelease(releaseId)?.EpisodeOffset ?? 0;
+            var index = session is null ? -1 : PickFile(session.Manager, req, offset);
             if (session is not null && index >= 0)
             {
                 if (remember)
@@ -874,7 +876,7 @@ public sealed class StreamResolver
             }
 
             var session = await _engine.AddAsync(source, ct, metadataTimeout).ConfigureAwait(false);
-            var index = PickFile(session.Manager, req);
+            var index = PickFile(session.Manager, req, release.EpisodeOffset);
             if (index < 0)
             {
                 _logger.LogInformation("No matching video file in {Release}", release.Title);

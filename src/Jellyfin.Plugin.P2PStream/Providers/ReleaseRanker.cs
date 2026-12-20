@@ -24,7 +24,7 @@ public static partial class ReleaseRanker
     ];
 
     /// <summary>Bump when the ranking rules change, so picks Auto made under the old rules are made again.</summary>
-    private const int RulesVersion = 6; // 2: foreign-language releases rank lower (0.9.4); 3: untagged releases count as SD; 4-5: stale counts discounted; 6: releases of other titles are filtered out
+    private const int RulesVersion = 7; // 2: foreign-language releases rank lower (0.9.4); 3: untagged releases count as SD; 4-5: stale counts discounted; 6: releases of other titles are filtered out; 7: zero-based packs shift the episode number
 
     /// <summary>
     /// Identifies the rules and settings that decide Auto's pick, including every filter (a release a filter now excludes
@@ -96,6 +96,10 @@ public static partial class ReleaseRanker
                 }
 
                 r.IsSeasonPack = match == EpisodeMatch.Pack;
+
+                // Some packs number a season from zero ("S1E0-23 of 24", files s01e00..s01e23):
+                // TMDB's episode N is file E(N-1) there.
+                r.EpisodeOffset = ZeroBasedEpisodes().IsMatch(name) ? -1 : 0;
             }
 
             if (request is not null && !SizeAllowed(r, request, c))
@@ -475,6 +479,18 @@ public static partial class ReleaseRanker
 
     private static EpisodeMatch MatchEpisodeTitle(string title, int season, int episode)
     {
+        // A range of three or more episodes (e.g. "S1E0-23 of 24") is a whole-season pack, not one multi-episode file.
+        foreach (Match m in EpisodeRegex().Matches(title))
+        {
+            var s = int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture);
+            var e1 = int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture);
+            var e2 = m.Groups["e2"].Success ? int.Parse(m.Groups["e2"].Value, CultureInfo.InvariantCulture) : e1;
+            if (s == season && episode >= e1 && episode <= e2 && e2 - e1 >= 2)
+            {
+                return EpisodeMatch.Pack;
+            }
+        }
+
         if (ContainsEpisode(title, season, episode))
         {
             return EpisodeMatch.Exact;
@@ -588,6 +604,9 @@ public static partial class ReleaseRanker
 
     [GeneratedRegex(@"(?:\bS(?<s>\d{1,2})\b|\bSeason[ ._]?(?<s>\d{1,2})\b)", RegexOptions.IgnoreCase)]
     private static partial Regex SeasonRegex();
+
+    [GeneratedRegex(@"\bS\d{1,2}[ ._-]?E0+\s*[-–]\s*E?\d+", RegexOptions.IgnoreCase)]
+    private static partial Regex ZeroBasedEpisodes();
 
     [GeneratedRegex(@"\b(?<s>\d{1,2})(?:st|nd|rd|th)[ ._]Season\b", RegexOptions.IgnoreCase)]
     private static partial Regex OrdinalSeasonRegex();

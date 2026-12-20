@@ -87,6 +87,20 @@ public class EpisodeFileMatchTests
     [InlineData("Show 1x02.mkv", 1, 2, true)]
     public void Episode_is_found_in_file_name(string path, int season, int episode, bool expected) =>
         Assert.Equal(expected, ReleaseRanker.ContainsEpisode(path, season, episode));
+
+    [Fact]
+    public void A_zero_based_season_pack_is_shifted_by_one_episode()
+    {
+        Settings();
+        var request = Episode(1, 3);
+        request.Title = "The X-Files";
+        var zeroBased = Release("The X-Files / S1E0-23 of 24 (Chris Carter) [1993, BDRip-AVC] Dub (S3)", 5, 13700);
+        var normal = Release("The X-Files / S1E1-24 of 24 (Chris Carter) [1993, BDRip-AVC]", 5, 13700);
+        var ranked = ReleaseRanker.Rank([zeroBased, normal], request);
+        Assert.Contains(zeroBased, ranked);
+        Assert.Equal(-1, zeroBased.EpisodeOffset);
+        Assert.Equal(0, normal.EpisodeOffset);
+    }
 }
 
 /// <summary>Release ids are what picks, menus and dead marks are keyed by: they must not change.</summary>

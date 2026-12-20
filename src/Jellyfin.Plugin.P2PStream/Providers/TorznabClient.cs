@@ -48,8 +48,16 @@ public sealed class TorznabClient
             var results = await SearchAllAsync(stage, ct, onSourceFailed).ConfigureAwait(false);
             if (results.Count > 0)
             {
-                _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type}", results.Count, req, stage["t"]);
-                return results;
+                // A stage can return unrelated seasons/episodes (RuTracker's tvsearch ignores season/ep and hands
+                // back whatever its text search found). Only stop here if something actually matches the request;
+                // otherwise try the next stage (e.g. the season-pack query that does find season 1).
+                if (ReleaseRanker.Rank(results, req).Count > 0)
+                {
+                    _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type}", results.Count, req, stage["t"]);
+                    return results;
+                }
+
+                _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type} don't match the request; trying the next search", results.Count, req, stage["t"]);
             }
         }
 

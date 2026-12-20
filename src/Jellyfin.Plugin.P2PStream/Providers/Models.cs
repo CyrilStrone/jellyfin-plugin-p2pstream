@@ -110,6 +110,9 @@ public sealed class ReleaseCandidate
     public int Resolution { get; set; }
 
     public bool IsSeasonPack { get; set; }
+
+    /// <summary>Gets or sets the offset from the episode number on TMDB to the numbering inside the release (e.g. -1 for S1E0-23 packs).</summary>
+    public int EpisodeOffset { get; set; }
 }
 
 public sealed record ResolvedStream(TorrentSession Session, int FileIndex);
