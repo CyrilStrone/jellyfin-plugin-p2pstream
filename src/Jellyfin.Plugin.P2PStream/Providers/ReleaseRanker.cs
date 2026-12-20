@@ -411,7 +411,8 @@ public static partial class ReleaseRanker
         (s ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
     /// <summary>
-    /// Returns true when a file name or release title contains the given episode (handles S01E02, S01E01-E03 and 1x02).
+    /// Returns true when a file name or release title contains the given episode
+    /// (handles S01E02, S01E01-E03, 1x02 and production codes like Futurama's 6ACV07).
     /// </summary>
     public static bool ContainsEpisode(string text, int season, int episode)
     {
@@ -427,6 +428,16 @@ public static partial class ReleaseRanker
         }
 
         foreach (Match m in CrossRegex().Matches(text))
+        {
+            if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season
+                && int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture) == episode)
+            {
+                return true;
+            }
+        }
+
+        // Production codes used instead of SxxEyy in some packs (Futurama: 6ACV07 = season 6, episode 7).
+        foreach (Match m in ProdCodeRegex().Matches(text))
         {
             if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season
                 && int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture) == episode)
@@ -565,6 +576,9 @@ public static partial class ReleaseRanker
 
     [GeneratedRegex(@"(?<![\dx])(?<s>\d{1,2})x(?<e>\d{2,3})(?!\d)", RegexOptions.IgnoreCase)]
     private static partial Regex CrossRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z\d])(?<s>\d{1,2})ACV(?<e>\d{1,3})(?!\d)", RegexOptions.IgnoreCase)]
+    private static partial Regex ProdCodeRegex();
 
     [GeneratedRegex(@"\s-\s(?<e>\d{1,3})(?:v\d)?(?=\s|\[|\(|\.|$)")]
     private static partial Regex AnimeEpisodeRegex();

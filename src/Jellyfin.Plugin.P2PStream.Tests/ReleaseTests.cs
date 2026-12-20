@@ -75,6 +75,20 @@ public class ResolutionTests
     }
 }
 
+/// <summary>Finding the requested episode inside a torrent's file list.</summary>
+public class EpisodeFileMatchTests
+{
+    [Theory]
+    [InlineData("Futurama – Season 6 (BDRemux)/6ACV07 «The Late Philip J. Fry» [BDRemux].mkv", 6, 7, true)]
+    [InlineData("Futurama – Season 7 (BDRemux)/7ACV01 «The Bots and the Bees» [BDRemux].mkv", 7, 1, true)]
+    [InlineData("Futurama – Season 6 (BDRemux)/6ACV07 «The Late Philip J. Fry» [BDRemux].mkv", 7, 7, false)]
+    [InlineData("Futurama – Season 6 (BDRemux)/6ACV07 «The Late Philip J. Fry» [BDRemux].mkv", 6, 8, false)]
+    [InlineData("Show S01E02.mkv", 1, 2, true)]
+    [InlineData("Show 1x02.mkv", 1, 2, true)]
+    public void Episode_is_found_in_file_name(string path, int season, int episode, bool expected) =>
+        Assert.Equal(expected, ReleaseRanker.ContainsEpisode(path, season, episode));
+}
+
 /// <summary>Release ids are what picks, menus and dead marks are keyed by: they must not change.</summary>
 public class ReleaseIdTests
 {
