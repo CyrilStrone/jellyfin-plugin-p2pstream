@@ -91,8 +91,45 @@ public class EpisodeFileMatchTests
     [InlineData("0607_The_Late-Philip_J.Fry_720p_ECO.mkv", 6, 8, false)]
     [InlineData("Futurama 2010 1080p.mkv", 1, 1, false)]
     [InlineData("Futurama 2010 1080p.mkv", 20, 10, false)]
+    [InlineData("Show Season 6 Episode 11.mkv", 6, 11, true)]
+    [InlineData("Show Season 6 Episode 11.mkv", 5, 11, false)]
+    [InlineData("Futurama/Сезон 6/Серия 11.mkv", 6, 11, true)]
+    [InlineData("Futurama/Сезон 6/Серия 11.mkv", 5, 11, false)]
+    [InlineData("Show 1 сезон 2 серия.mkv", 1, 2, true)]
+    [InlineData("Show.S06EP11.mkv", 6, 11, true)]
+    [InlineData("Show S06 - E11.mkv", 6, 11, true)]
+    [InlineData("Show S06.EP.11.mkv", 6, 11, true)]
+    [InlineData("Show 1.02.mkv", 1, 2, true)]
+    [InlineData("Show 1-02.mkv", 1, 2, true)]
+    [InlineData("Show 6.11.mkv", 6, 11, true)]
+    [InlineData("Show 6х11.mkv", 6, 11, true)]
+    [InlineData("Show 1x2.mkv", 1, 2, true)]
+    [InlineData("Show 101.mkv", 1, 1, true)]
+    [InlineData("Show 611.mkv", 6, 11, true)]
+    [InlineData("Show 1101.mkv", 11, 1, true)]
+    [InlineData("Show 720p.mkv", 7, 20, false)]
+    [InlineData("Show/Season 6/11.mkv", 6, 11, true)]
+    [InlineData("Show/Сезон 6/11 - Title.mkv", 6, 11, true)]
+    [InlineData("Show/Season 6/2010.mkv", 6, 20, false)]
     public void Episode_is_found_in_file_name(string path, int season, int episode, bool expected) =>
         Assert.Equal(expected, ReleaseRanker.ContainsEpisode(path, season, episode));
+
+    [Fact]
+    public void Worded_season_packs_are_classified_and_filtered()
+    {
+        Settings();
+        var request = Episode(1, 2);
+        request.Title = "Example Show";
+        var pack = Release("Example Show / Season 1 / Episodes 1-12 [1080p] WEB-DL", 10, 20000);
+        var wrong = Release("Example Show / Season 2 / Episodes 1-12 [1080p] WEB-DL", 10, 20000);
+        var single = Release("Example Show / Season 1 / Episode 2 [1080p] WEB-DL", 10, 1500);
+        var ranked = ReleaseRanker.Rank([pack, wrong, single], request);
+        Assert.DoesNotContain(wrong, ranked);
+        Assert.Contains(pack, ranked);
+        Assert.True(pack.IsSeasonPack);
+        Assert.Contains(single, ranked);
+        Assert.False(single.IsSeasonPack);
+    }
 
     [Fact]
     public void A_zero_based_season_pack_is_shifted_by_one_episode()

@@ -24,7 +24,7 @@ public static partial class ReleaseRanker
     ];
 
     /// <summary>Bump when the ranking rules change, so picks Auto made under the old rules are made again.</summary>
-    private const int RulesVersion = 7; // 2: foreign-language releases rank lower (0.9.4); 3: untagged releases count as SD; 4-5: stale counts discounted; 6: releases of other titles are filtered out; 7: zero-based packs shift the episode number
+    private const int RulesVersion = 8; // 2: foreign-language releases rank lower (0.9.4); 3: untagged releases count as SD; 4-5: stale counts discounted; 6: releases of other titles are filtered out; 7: zero-based packs shift the episode number; 8: worded/separated/concatenated episode names
 
     /// <summary>
     /// Identifies the rules and settings that decide Auto's pick, including every filter (a release a filter now excludes
@@ -460,8 +460,89 @@ public static partial class ReleaseRanker
             }
         }
 
+        // Worded names: "Season 6 Episode 11", "Сезон 6, серия 11", "1 сезон 2 серия", "Серия 11".
+        var seasons = AllSeasonNumbers(text);
+        var wordEpisodes = WordEpisodeRanges(text);
+        if (wordEpisodes.Any(r => episode >= r.First && episode <= r.Last)
+            && (seasons.Count == 0 || seasons.Contains(season)))
+        {
+            return true;
+        }
+
+        // Season from a folder or the release name, episode as a bare number in the file name:
+        // "Show/Season 6/11.mkv", "Шоу/Сезон 6/11 - Title.mkv".
+        var slash = text.LastIndexOfAny(['/', '\\']);
+        if (slash >= 0)
+        {
+            var bare = BareFileEpisodeRegex().Match(text[(slash + 1)..]);
+            if (bare.Success && int.Parse(bare.Groups["e"].Value, CultureInfo.InvariantCulture) == episode
+                && seasons.Contains(season))
+            {
+                return true;
+            }
+        }
+
+        // Dot/dash/underscore separators: "1.02", "1-02", "01_02".
+        foreach (Match m in DotDashEpisodeRegex().Matches(text))
+        {
+            if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season
+                && int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture) == episode)
+            {
+                return true;
+            }
+        }
+
+        // Three-digit season+episode: "101" = S1E01, "611" = S6E11 (common resolutions are skipped).
+        foreach (Match m in ThreeDigitEpisodeRegex().Matches(text))
+        {
+            if (!CommonNonEpisodeNumbers.Contains(m.Value)
+                && int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season
+                && int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture) == episode)
+            {
+                return true;
+            }
+        }
+
+        // Four-digit season+episode for seasons 10-15: "1101" = S11E01 (years 19xx/20xx don't match).
+        foreach (Match m in FourDigitEpisodeRegex().Matches(text))
+        {
+            if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season
+                && int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture) == episode)
+            {
+                return true;
+            }
+        }
+
         return AnimeEpisode(text) == episode && AnimeSeasonMatches(text, season);
     }
+
+    private static readonly HashSet<string> CommonNonEpisodeNumbers = new(StringComparer.Ordinal)
+    {
+        "264", "265", "360", "480", "576", "720"
+    };
+
+    private static List<int> WordSeasonNumbers(string text) =>
+        WordsSeasonRegex().Matches(text).Select(m => int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture)).ToList();
+
+    private static List<(int First, int Last)> WordEpisodeRanges(string text)
+    {
+        var list = new List<(int First, int Last)>();
+        foreach (Match m in WordsEpisodeRegex().Matches(text))
+        {
+            var first = int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture);
+            var last = m.Groups["e2"].Success ? int.Parse(m.Groups["e2"].Value, CultureInfo.InvariantCulture) : first;
+            list.Add((first, last));
+        }
+
+        return list;
+    }
+
+    private static List<int> AllSeasonNumbers(string text) =>
+        WordSeasonNumbers(text)
+            .Concat(SeasonRegex().Matches(text).Select(m => int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture)))
+            .Concat(OrdinalSeasonRegex().Matches(text).Select(m => int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture)))
+            .Distinct()
+            .ToList();
 
     /// <summary>
     /// Anime names give the season as "S2 - 05", "Season 2 - 05" or "2nd Season - 05", or not at all (then it's the
@@ -499,6 +580,30 @@ public static partial class ReleaseRanker
             {
                 return EpisodeMatch.Pack;
             }
+        }
+
+        // Worded release names: "Season 6 / Episodes 1-11", "Сезон 6. Серии 1-11", "Season 6 Episode 11".
+        var wordSeasons = WordSeasonNumbers(title);
+        var wordEpisodes = WordEpisodeRanges(title);
+        if (wordSeasons.Count > 0 || wordEpisodes.Count > 0)
+        {
+            if (wordSeasons.Count > 0 && !wordSeasons.Contains(season))
+            {
+                return EpisodeMatch.Wrong;
+            }
+
+            if (wordEpisodes.Count > 0)
+            {
+                var hit = wordEpisodes.Where(r => episode >= r.First && episode <= r.Last).ToList();
+                if (hit.Count == 0)
+                {
+                    return EpisodeMatch.Wrong;
+                }
+
+                return hit.Any(r => r.Last - r.First >= 2) ? EpisodeMatch.Pack : EpisodeMatch.Exact;
+            }
+
+            return EpisodeMatch.Pack;
         }
 
         if (ContainsEpisode(title, season, episode))
@@ -597,10 +702,10 @@ public static partial class ReleaseRanker
     [GeneratedRegex(@"\b(web|web-?dl|web-?rip|hdtv|pdtv|dsr|bdrip|brrip|dvd|dvdscr|x264|x265|h264|h 264|h\.264|hevc|divx)\b", RegexOptions.IgnoreCase)]
     private static partial Regex SceneSource();
 
-    [GeneratedRegex(@"S(?<s>\d{1,2})[ ._-]?E(?<e>\d{1,3})(?:[-E]+(?<e2>\d{1,3}))?", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"S(?<s>\d{1,2})[ ._-]*E(?:P)?[ ._-]?(?<e>\d{1,3})(?:[-E]+(?<e2>\d{1,3}))?", RegexOptions.IgnoreCase)]
     private static partial Regex EpisodeRegex();
 
-    [GeneratedRegex(@"(?<![\dx])(?<s>\d{1,2})x(?<e>\d{2,3})(?!\d)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![\p{L}\d])(?<s>\d{1,2})\s*[xх×]\s*(?<e>\d{1,3})(?!\d)", RegexOptions.IgnoreCase)]
     private static partial Regex CrossRegex();
 
     [GeneratedRegex(@"(?<![A-Za-z\d])(?<s>\d{1,2})ACV(?<e>\d{1,3})(?!\d)", RegexOptions.IgnoreCase)]
@@ -608,6 +713,24 @@ public static partial class ReleaseRanker
 
     [GeneratedRegex(@"(?<![\dA-Za-z])0(?<s>[1-9])(?<e>\d{2})(?!\d)")]
     private static partial Regex ZeroPaddedPairRegex();
+
+    [GeneratedRegex(@"(?<![\p{L}\d])(?<s>\d{1,2})[._-](?<e>\d{2,3})(?!\d)")]
+    private static partial Regex DotDashEpisodeRegex();
+
+    [GeneratedRegex(@"(?<![\p{L}\d])(?<s>[1-9])(?<e>\d{2})(?![\p{L}\d])")]
+    private static partial Regex ThreeDigitEpisodeRegex();
+
+    [GeneratedRegex(@"(?<![\p{L}\d])(?<s>1[0-5])(?<e>\d{2})(?![\p{L}\d])")]
+    private static partial Regex FourDigitEpisodeRegex();
+
+    [GeneratedRegex(@"(?:(?<!\p{L})(?:Season|Series|Сезон)\s*[:._-]?\s*(?<s>\d{1,2})|(?<![\d\p{L}])(?<s>\d{1,2})\s*-?\s*[йя]?\s*(?:Season|Сезон)(?!\p{L}))", RegexOptions.IgnoreCase)]
+    private static partial Regex WordsSeasonRegex();
+
+    [GeneratedRegex(@"(?:(?<!\p{L})(?:Episodes|Episode|Ep\.?|Эпизод|Серия|Серии)\s*[:._-]?\s*(?<e>\d{1,3})(?:\s*[-–]\s*(?:Episode|Ep\.?|E|Серия|Серии)?\s*(?<e2>\d{1,3}))?|(?<![\d\p{L}])(?<e>\d{1,3})\s*(?:-?[йя]\s*)?(?:Серия|Серии|Эпизод)(?!\p{L}))", RegexOptions.IgnoreCase)]
+    private static partial Regex WordsEpisodeRegex();
+
+    [GeneratedRegex(@"^(?<e>\d{1,3})(?=$|[\s._\-\[\(])")]
+    private static partial Regex BareFileEpisodeRegex();
 
     [GeneratedRegex(@"\s-\s(?<e>\d{1,3})(?:v\d)?(?=\s|\[|\(|\.|$)")]
     private static partial Regex AnimeEpisodeRegex();
