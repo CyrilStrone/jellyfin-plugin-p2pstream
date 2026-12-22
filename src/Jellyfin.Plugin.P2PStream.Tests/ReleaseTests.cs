@@ -85,6 +85,12 @@ public class EpisodeFileMatchTests
     [InlineData("Futurama – Season 6 (BDRemux)/6ACV07 «The Late Philip J. Fry» [BDRemux].mkv", 6, 8, false)]
     [InlineData("Show S01E02.mkv", 1, 2, true)]
     [InlineData("Show 1x02.mkv", 1, 2, true)]
+    [InlineData("0611_Lrrreconcilable_Ndndifferences_720p_ECO.mkv", 6, 11, true)]
+    [InlineData("0611 - Lrrreconcilable Ndndifferences.avi", 6, 11, true)]
+    [InlineData("0607_The_Late-Philip_J.Fry_720p_ECO.mkv", 6, 7, true)]
+    [InlineData("0607_The_Late-Philip_J.Fry_720p_ECO.mkv", 6, 8, false)]
+    [InlineData("Futurama 2010 1080p.mkv", 1, 1, false)]
+    [InlineData("Futurama 2010 1080p.mkv", 20, 10, false)]
     public void Episode_is_found_in_file_name(string path, int season, int episode, bool expected) =>
         Assert.Equal(expected, ReleaseRanker.ContainsEpisode(path, season, episode));
 

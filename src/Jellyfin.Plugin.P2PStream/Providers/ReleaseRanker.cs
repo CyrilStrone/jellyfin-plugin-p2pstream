@@ -450,6 +450,16 @@ public static partial class ReleaseRanker
             }
         }
 
+        // Zero-padded season+episode pairs (Futurama packs: 0601_Rebirth, 0611 - ... = season 6, episode 1 / 11).
+        foreach (Match m in ZeroPaddedPairRegex().Matches(text))
+        {
+            if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season
+                && int.Parse(m.Groups["e"].Value, CultureInfo.InvariantCulture) == episode)
+            {
+                return true;
+            }
+        }
+
         return AnimeEpisode(text) == episode && AnimeSeasonMatches(text, season);
     }
 
@@ -595,6 +605,9 @@ public static partial class ReleaseRanker
 
     [GeneratedRegex(@"(?<![A-Za-z\d])(?<s>\d{1,2})ACV(?<e>\d{1,3})(?!\d)", RegexOptions.IgnoreCase)]
     private static partial Regex ProdCodeRegex();
+
+    [GeneratedRegex(@"(?<![\dA-Za-z])0(?<s>[1-9])(?<e>\d{2})(?!\d)")]
+    private static partial Regex ZeroPaddedPairRegex();
 
     [GeneratedRegex(@"\s-\s(?<e>\d{1,3})(?:v\d)?(?=\s|\[|\(|\.|$)")]
     private static partial Regex AnimeEpisodeRegex();
