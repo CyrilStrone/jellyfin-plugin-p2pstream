@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Jellyfin.Plugin.P2PStream.Torrent;
@@ -37,6 +39,7 @@ public sealed partial class TorrentSubtitles
         _engine = engine;
         _services = services;
         _logger = logger;
+        MigrateLegacyStateFiles();
     }
 
     /// <summary>
@@ -103,13 +106,20 @@ public sealed partial class TorrentSubtitles
     {
         var dir = Path.GetDirectoryName(item.Path)!;
         var baseName = Path.GetFileNameWithoutExtension(item.Path);
-        var statePath = Path.Combine(dir, "." + baseName + ".p2psubs.json");
+        var statePath = StatePathFor(item.Path);
+        var legacyStatePath = LegacyStatePath(item.Path);
         var manager = resolved.Session.Manager;
         var release = $"{manager.InfoHashes.V1OrV2.ToHex()}:{resolved.FileIndex}";
 
         var state = ReadState(statePath);
+        if (state.Release is null && state.Files.Count == 0 && File.Exists(legacyStatePath))
+        {
+            state = ReadState(legacyStatePath);
+        }
+
         if (state.Release == release)
         {
+            TryDelete(legacyStatePath);
             return; // already done for this release
         }
 
@@ -159,7 +169,11 @@ public sealed partial class TorrentSubtitles
         }
 
         // Marked as done for this release only if every file was written; otherwise the next play tries again.
+        // The state file lives in the plugin's data folder, not next to the .strm file: Jellyfin's library monitor
+        // watches the catalog folders, and a state file appearing there made it refresh the season and reload the UI.
+        Directory.CreateDirectory(Path.GetDirectoryName(statePath)!);
         File.WriteAllText(statePath, JsonSerializer.Serialize(new State(failed == 0 ? release : null, written)));
+        TryDelete(legacyStatePath);
 
         // Jellyfin caches folder listings: make it look again, so its next check of the title finds them.
         _services.GetService<IDirectoryService>()?.GetFilePaths(dir, true);
@@ -346,6 +360,77 @@ public sealed partial class TorrentSubtitles
         return done == data.Length ? data : [];
     }
 
+    private static string LegacyStatePath(string strmPath)
+        => Path.Combine(Path.GetDirectoryName(strmPath)!, "." + Path.GetFileNameWithoutExtension(strmPath) + ".p2psubs.json");
+
+    private static string StatePathFor(string strmPath)
+    {
+        var dataFolder = Plugin.Instance?.DataFolderPath ?? Path.GetTempPath();
+        var normalized = Path.GetFullPath(strmPath).ToUpperInvariant();
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
+        return Path.Combine(dataFolder, "subtitle-state", hash[..32] + ".json");
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    /// <summary>Older versions kept the state next to the .strm file, where Jellyfin's library monitor saw it.</summary>
+    private void MigrateLegacyStateFiles()
+    {
+        try
+        {
+            var catalog = Plugin.Instance?.CatalogPath;
+            if (string.IsNullOrEmpty(catalog) || !Directory.Exists(catalog))
+            {
+                return;
+            }
+
+            var moved = 0;
+            foreach (var legacy in Directory.EnumerateFiles(catalog, ".*.p2psubs.json", SearchOption.AllDirectories))
+            {
+                var dir = Path.GetDirectoryName(legacy)!;
+                var name = Path.GetFileName(legacy);
+                if (!name.StartsWith('.') || !name.EndsWith(".p2psubs.json", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var baseName = name[1..^".p2psubs.json".Length];
+                var strm = Path.Combine(dir, baseName + ".strm");
+                var target = StatePathFor(strm);
+                if (File.Exists(target))
+                {
+                    TryDelete(legacy);
+                    continue;
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Move(legacy, target);
+                moved++;
+            }
+
+            if (moved > 0)
+            {
+                _logger.LogInformation("Moved {Count} subtitle state file(s) out of the catalog folder", moved);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug("Subtitle state migration skipped: {Message}", ex.Message);
+        }
+    }
+
     private static State ReadState(string path)
     {
         try
@@ -366,9 +451,14 @@ public sealed partial class TorrentSubtitles
         var owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            if (strmPath is not null && Path.GetDirectoryName(strmPath) is { } dir)
+            if (strmPath is not null)
             {
-                var statePath = Path.Combine(dir, "." + Path.GetFileNameWithoutExtension(strmPath) + ".p2psubs.json");
+                var statePath = StatePathFor(strmPath);
+                if (!File.Exists(statePath))
+                {
+                    statePath = LegacyStatePath(strmPath);
+                }
+
                 if (File.Exists(statePath) && JsonSerializer.Deserialize<State>(File.ReadAllText(statePath)) is { } state)
                 {
                     owned.UnionWith(state.Files);
