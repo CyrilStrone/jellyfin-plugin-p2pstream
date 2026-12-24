@@ -516,6 +516,47 @@ public static partial class ReleaseRanker
         return AnimeEpisode(text) == episode && AnimeSeasonMatches(text, season);
     }
 
+    /// <summary>
+    /// True when the name explicitly ties itself to the requested season/episode (SxxEyy, 1x02, 6ACV07, 0611,
+    /// "Season 6", "Сезон 6", a season range, ...). A title with no season/episode notation at all (e.g. a generic
+    /// "Show 1-17" collection) returns false, so a search can try the next, more precise stage.
+    /// </summary>
+    public static bool ExplicitlyMatchesEpisode(string title, int season, int episode)
+    {
+        if (ContainsEpisode(title, season, episode))
+        {
+            return true;
+        }
+
+        foreach (Match m in SeasonRangeRegex().Matches(title))
+        {
+            var a = int.Parse(m.Groups["a"].Value, CultureInfo.InvariantCulture);
+            var b = int.Parse(m.Groups["b"].Value, CultureInfo.InvariantCulture);
+            if (season >= a && season <= b)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in SeasonRegex().Matches(title))
+        {
+            if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season)
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in OrdinalSeasonRegex().Matches(title))
+        {
+            if (int.Parse(m.Groups["s"].Value, CultureInfo.InvariantCulture) == season)
+            {
+                return true;
+            }
+        }
+
+        return WordSeasonNumbers(title).Contains(season);
+    }
+
     private static readonly HashSet<string> CommonNonEpisodeNumbers = new(StringComparer.Ordinal)
     {
         "264", "265", "360", "480", "576", "720"

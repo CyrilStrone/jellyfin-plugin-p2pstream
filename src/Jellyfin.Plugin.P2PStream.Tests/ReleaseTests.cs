@@ -131,6 +131,14 @@ public class EpisodeFileMatchTests
         Assert.False(single.IsSeasonPack);
     }
 
+    [Theory]
+    [InlineData("Futurama / S6E1-26 of 26 (Matt Groening) [2011, BDRip 1080p]", 6, 17, true)]
+    [InlineData("Futurama / Season 6 / Episodes 1-26 [1080p]", 6, 17, true)]
+    [InlineData("The X-Files / S1E0-23 of 24 (Chris Carter) [1993, BDRip-AVC]", 1, 3, true)]
+    [InlineData("[MULT] / Futurama 6 1-17 [2010 - 2011, WEB-DL] [MP4, 640x] [VO-PRODUCTION]", 6, 17, false)]
+    public void Only_titles_that_name_the_season_or_episode_are_explicit(string title, int season, int episode, bool expected) =>
+        Assert.Equal(expected, ReleaseRanker.ExplicitlyMatchesEpisode(title, season, episode));
+
     [Fact]
     public void A_zero_based_season_pack_is_shifted_by_one_episode()
     {

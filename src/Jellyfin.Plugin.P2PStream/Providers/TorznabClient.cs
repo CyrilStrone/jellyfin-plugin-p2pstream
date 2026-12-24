@@ -43,25 +43,38 @@ public sealed class TorznabClient
     public async Task<List<ReleaseCandidate>> SearchAsync(MediaRequest req, CancellationToken ct, Action<bool>? onSourceFailed = null)
     {
         var stages = BuildStages(req);
+        List<ReleaseCandidate>? weak = null;
         foreach (var stage in stages)
         {
             var results = await SearchAllAsync(stage, ct, onSourceFailed).ConfigureAwait(false);
             if (results.Count > 0)
             {
                 // A stage can return unrelated seasons/episodes (RuTracker's tvsearch ignores season/ep and hands
-                // back whatever its text search found). Only stop here if something actually matches the request;
-                // otherwise try the next stage (e.g. the season-pack query that does find season 1).
-                if (ReleaseRanker.Rank(results, req).Count > 0)
+                // back whatever its text search found) or only vague names with no season/episode notation.
+                // Stop only when a result explicitly names the requested season/episode (or the title is a movie);
+                // otherwise remember weak matches and try the next stage (e.g. the season-pack query).
+                var ranked = ReleaseRanker.Rank(results, req);
+                if (ranked.Count > 0)
                 {
-                    _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type}", results.Count, req, stage["t"]);
-                    return results;
-                }
+                    if (req.Kind != MediaKind.Episode
+                        || ranked.Any(r => ReleaseRanker.ExplicitlyMatchesEpisode(r.DisplayTitle, req.Season, req.Episode)))
+                    {
+                        _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type}", results.Count, req, stage["t"]);
+                        return weak is null ? results : results.Concat(weak).ToList();
+                    }
 
-                _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type} don't match the request; trying the next search", results.Count, req, stage["t"]);
+                    weak ??= [];
+                    weak.AddRange(results);
+                    _logger.LogDebug("Torznab: {Count} vague results for {Request} using t={Type}; trying the next search", results.Count, req, stage["t"]);
+                }
+                else
+                {
+                    _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type} don't match the request; trying the next search", results.Count, req, stage["t"]);
+                }
             }
         }
 
-        return [];
+        return weak ?? [];
     }
 
     /// <summary>Free-text search across every indexer (used by the config page).</summary>
