@@ -43,62 +43,48 @@ public sealed class TorznabClient
     public async Task<List<ReleaseCandidate>> SearchAsync(MediaRequest req, CancellationToken ct, Action<bool>? onSourceFailed = null)
     {
         var stages = BuildStages(req);
-        var strict = new Dictionary<string, ReleaseCandidate>(StringComparer.Ordinal);
-        var weak = new Dictionary<string, ReleaseCandidate>(StringComparer.Ordinal);
         static string Key(ReleaseCandidate r) => !string.IsNullOrEmpty(r.InfoHash)
             ? "h:" + r.InfoHash.ToLowerInvariant()
             : "t:" + (r.Title ?? string.Empty).Trim().ToLowerInvariant();
 
+        if (req.Kind == MediaKind.Episode)
+        {
+            // For episodes, run every stage and merge: Jackett/RuTracker's tvsearch ignores season/episode in
+            // different ways from query to query (returning one partial pack or a single release for the same
+            // episode), while the season-only stage finds the full-season packs. An early exit on the first
+            // stage with a hit is what made single episodes fail unpredictably.
+            var merged = new Dictionary<string, ReleaseCandidate>(StringComparer.Ordinal);
+            foreach (var stage in stages)
+            {
+                var results = await SearchAllAsync(stage, ct, onSourceFailed).ConfigureAwait(false);
+                if (results.Count == 0)
+                {
+                    continue;
+                }
+
+                var ranked = ReleaseRanker.Rank(results, req);
+                foreach (var r in ranked)
+                {
+                    merged.TryAdd(Key(r), r);
+                }
+
+                _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type} ({Total} unique so far)", results.Count, req, stage["t"], merged.Count);
+            }
+
+            return merged.Values.ToList();
+        }
+
         foreach (var stage in stages)
         {
             var results = await SearchAllAsync(stage, ct, onSourceFailed).ConfigureAwait(false);
-            if (results.Count == 0)
-            {
-                continue;
-            }
-
-            // A stage can return unrelated seasons/episodes (RuTracker's tvsearch ignores season/ep and hands
-            // back whatever its text search found), only vague names with no season/episode notation, or just one
-            // partial pack (e.g. S6E1-18 for S06E18). Collect explicit matches across stages until there are several
-            // to rank, so the full-season packs from the season-only stage are not missed.
-            var ranked = ReleaseRanker.Rank(results, req);
-            if (ranked.Count == 0)
-            {
-                _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type} don't match the request; trying the next search", results.Count, req, stage["t"]);
-                continue;
-            }
-
-            if (req.Kind != MediaKind.Episode)
+            if (results.Count > 0 && ReleaseRanker.Rank(results, req).Count > 0)
             {
                 _logger.LogDebug("Torznab: {Count} results for {Request} using t={Type}", results.Count, req, stage["t"]);
                 return results;
             }
-
-            var explicitResults = ranked.Where(r => ReleaseRanker.ExplicitlyMatchesEpisode(r.DisplayTitle, req.Season, req.Episode)).ToList();
-            if (explicitResults.Count == 0)
-            {
-                foreach (var r in ranked)
-                {
-                    weak.TryAdd(Key(r), r);
-                }
-
-                _logger.LogDebug("Torznab: {Count} vague results for {Request} using t={Type}; trying the next search", results.Count, req, stage["t"]);
-                continue;
-            }
-
-            foreach (var r in ranked)
-            {
-                strict.TryAdd(Key(r), r);
-            }
-
-            _logger.LogDebug("Torznab: {Count} explicit results for {Request} using t={Type} (total {Total})", explicitResults.Count, req, stage["t"], strict.Count);
-            if (strict.Count >= 3)
-            {
-                return strict.Values.Concat(weak.Values).ToList();
-            }
         }
 
-        return strict.Count > 0 ? strict.Values.Concat(weak.Values).ToList() : weak.Values.ToList();
+        return [];
     }
 
     /// <summary>Free-text search across every indexer (used by the config page).</summary>
