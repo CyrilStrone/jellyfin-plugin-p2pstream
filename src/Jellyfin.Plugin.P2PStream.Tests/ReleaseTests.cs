@@ -146,6 +146,20 @@ public class EpisodeFileMatchTests
     }
 }
 
+/// <summary>The Version menu shows short quality facts, not the long release name.</summary>
+public class MenuLabelTests
+{
+    [Fact]
+    public void Compact_menu_label_keeps_quality_facts_and_drops_the_release_name()
+    {
+        var r = Release("Example.Show.S06E11.720p.WEB-DL.H264-GROUP", 9, 7987, origin: "RuTracker");
+        r.Resolution = 720;
+        Assert.Equal("720p · 7.8 GB · 9 seeds · WEBRip · RuTracker", StreamOptions.MenuLabel(r));
+        Assert.Equal("720p · 7.8 GB · RuTracker", StreamOptions.MenuLabel(r, seeds: false, type: false));
+        Assert.EndsWith(" — Example.Show.S06E11.720p.WEB-DL.H264-GROUP", StreamOptions.Label(r));
+    }
+}
+
 /// <summary>Release ids are what picks, menus and dead marks are keyed by: they must not change.</summary>
 public class ReleaseIdTests
 {

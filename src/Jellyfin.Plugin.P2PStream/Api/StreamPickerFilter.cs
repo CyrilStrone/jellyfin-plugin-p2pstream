@@ -254,15 +254,15 @@ public sealed partial class StreamPickerFilter : IAsyncActionFilter
         {
             deviceFits = fits;
             autoRelease = fits;
-            auto.Name = $"Auto ({DeviceRules.Describe(rule)} on this device) — plays: " + ReleaseRanker.CleanTitle(fits.DisplayTitle);
+            auto.Name = $"Auto ({DeviceRules.Describe(rule)} on this device) — " + StreamOptions.MenuLabel(fits, seeds: false, type: false);
         }
         else
         {
             auto.Name = own is not null
-                ? "Auto (your pick) — now: " + ReleaseRanker.CleanTitle(own!.DisplayTitle)
-                : current is not null
-                ? "Auto (best match) — now: " + (autoRelease is not null ? ReleaseRanker.CleanTitle(autoRelease.DisplayTitle) : current)
-                : "Auto (best match) — tries first: " + ReleaseRanker.CleanTitle(releases[0].DisplayTitle);
+                ? "Auto (your pick) — now: " + StreamOptions.MenuLabel(own!, seeds: false, type: false)
+                : current is not null && autoRelease is not null
+                ? "Auto (best match) — now: " + StreamOptions.MenuLabel(autoRelease, seeds: false, type: false)
+                : "Auto (best match) — tries first: " + StreamOptions.MenuLabel(releases[0], seeds: false, type: false);
         }
 
         // Start loading what this device will play: this person's pick, else the best release within the device's
@@ -777,7 +777,7 @@ public sealed partial class StreamPickerFilter : IAsyncActionFilter
             var label = g.Key == 2160 ? "4K" : g.Key + "p";
             var size = best.Size > 0 ? $" · {best.Size / (double)(1L << 30):0.0} GB" : string.Empty;
             var seeds = best.Seeders >= 0 ? $" · {best.Seeders} seeds{(best.LiveSeeders ? " live" : string.Empty)}" : string.Empty;
-            source.Name = $"Best {label} · {g.Count()} available{seeds}{size} — {ReleaseRanker.CleanTitle(best.DisplayTitle)}";
+            source.Name = $"Best {label} ({g.Count()}){size}{seeds}";
             list.Add(source);
         }
 

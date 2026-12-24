@@ -105,8 +105,8 @@ public sealed class StreamOptions
         return Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(identity))).ToLowerInvariant();
     }
 
-    /// <summary>The Version menu label, Elementum-style: "1080p · 8.0 GB · 1234 seeds · BluRay · KickAss — release name".</summary>
-    public static string Label(ReleaseCandidate r)
+    /// <summary>Compact menu label: "1080p · 8.0 GB · 1234 seeds · BluRay · RuTracker" (no release name).</summary>
+    public static string MenuLabel(ReleaseCandidate r, bool seeds = true, bool type = true)
     {
         var parts = new List<string>
         {
@@ -119,18 +119,31 @@ public sealed class StreamOptions
                 : (r.Size / (double)(1L << 20)).ToString("0", CultureInfo.InvariantCulture) + " MB");
         }
 
-        parts.Add(r.Seeders >= 0 ? r.Seeders.ToString(CultureInfo.InvariantCulture) + (r.LiveSeeders ? " seeds live" : " seeds") : "seeds ?");
-        var type = ReleaseRanker.DetectReleaseType(r.Title);
-        var typeLabel = ReleaseRanker.ReleaseTypes.FirstOrDefault(t => t.Id == type).Label;
-        if (typeLabel is not null)
+        if (seeds)
         {
-            parts.Add(typeLabel.Split('/')[^1]);
+            parts.Add(r.Seeders >= 0 ? r.Seeders.ToString(CultureInfo.InvariantCulture) + (r.LiveSeeders ? " seeds live" : " seeds") : "seeds ?");
         }
 
-        parts.Add(r.Origin);
-        // The full name, however long (the fullest known: another site may have cut it short).
-        return string.Join(" · ", parts) + " — " + r.DisplayTitle;
+        if (type)
+        {
+            var releaseType = ReleaseRanker.DetectReleaseType(r.Title);
+            var typeLabel = ReleaseRanker.ReleaseTypes.FirstOrDefault(t => t.Id == releaseType).Label;
+            if (typeLabel is not null)
+            {
+                parts.Add(typeLabel.Split('/')[^1]);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(r.Origin))
+        {
+            parts.Add(r.Origin);
+        }
+
+        return string.Join(" · ", parts);
     }
+
+    /// <summary>The Version menu label with the full release name: "1080p · 8.0 GB · 1234 seeds · BluRay · KickAss — release name".</summary>
+    public static string Label(ReleaseCandidate r) => MenuLabel(r) + " — " + r.DisplayTitle;
 
     /// <summary>The ranking rules plus which sources are searched: a list made under other ones is searched again.</summary>
     /// <summary>"Nothing found" holds only under the settings and sources it was found with: changing them searches again.</summary>

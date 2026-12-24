@@ -236,7 +236,7 @@ public static partial class StreamPicker
                 ?? new MediaSourceInfo { IsRemote = true, SupportsDirectStream = true, SupportsTranscoding = true, SupportsProbing = true };
             source.Id = RegisterVersion(item, id);
             source.ETag = id;
-            source.Name = StreamOptions.Label(r);
+            source.Name = StreamOptions.MenuLabel(r);
             source.Path = strmUrl + "?release=" + id;
             source.Protocol = MediaProtocol.Http;
             source.IsRemote = true;

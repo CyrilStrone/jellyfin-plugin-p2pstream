@@ -535,7 +535,7 @@ public sealed partial class VirtualSearchService
             Id = virtualItemId.ToString("N"),
             ETag = "auto",
             Name = releases.Count > 0
-                ? "Auto (best match) — tries first: " + ReleaseRanker.CleanTitle(releases[0].DisplayTitle)
+                ? "Auto (best match) — tries first: " + StreamOptions.MenuLabel(releases[0], seeds: false, type: false)
                 : "Auto (best match)",
             Path = strmUrl,
             Protocol = MediaProtocol.Http,
@@ -556,7 +556,7 @@ public sealed partial class VirtualSearchService
             {
                 Id = versionId.ToString("N"),
                 ETag = releaseId,
-                Name = StreamOptions.Label(release),
+                Name = StreamOptions.MenuLabel(release),
                 Path = strmUrl + "?release=" + releaseId,
                 Protocol = MediaProtocol.Http,
                 IsRemote = true,
